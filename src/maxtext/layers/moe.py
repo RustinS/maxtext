@@ -84,6 +84,9 @@ SEQ_SHARD_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_seq_shard_a
 EMO_TRAIN_STEP: contextvars.ContextVar = contextvars.ContextVar("moe_emo_train_step", default=None)
 # The batch dimensions of the sparse router, inside the shard_map with per-step sampling.
 EMO_BATCH_SHARD_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_emo_batch_shard_axes", default=())
+# Optional layer index folded into the EMo pool key so unscanned layers sharing one RNG stream
+# still draw independent pool sizes (see allenai/oe-planning#142).
+EMO_LAYER_INDEX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_layer_index", default=None)
 
 
 # Mesh axes all-gathered onto axis 0 of gate_logits inside roe_ag_and_route before permute() (e.g. ("context",
@@ -110,6 +113,9 @@ def _emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts):
     layer_key = jax.random.wrap_key_data(jax.random.key_data(layer_key), dtype="rbg")
   # Separate pool draws from parameter initialization, which folds its own counter into the layer key.
   pool_key = jax.random.fold_in(layer_key, 0x454D4F)  # "EMO" in ASCII
+  layer_idx = EMO_LAYER_INDEX.get()
+  if layer_idx is not None:
+    pool_key = jax.random.fold_in(pool_key, layer_idx)
   # The shard_map accepts a replicated key. NNX counter writes inside it do not reach the model.
   return jax.random.fold_in(pool_key, step), batch_axes
 

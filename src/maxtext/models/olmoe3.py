@@ -2213,12 +2213,16 @@ class OLMoE3DecoderLayer(nnx.Module):
       latent_in = self.latent_down(ffn_in) if self.moe_block is not None else None
     if self.moe_block is not None:
       # input_ids carries the packed segment ids for the EMo document pools.
-      routed, load_balance_loss, _ = self.moe_block(
-          latent_in,
-          gate_inputs=ffn_in,
-          input_ids=decoder_segment_ids,
-          precomputed_gate_logits=precomputed_gate,
-      )
+      layer_idx_token = moe.EMO_LAYER_INDEX.set(self.layer_idx)
+      try:
+        routed, load_balance_loss, _ = self.moe_block(
+            latent_in,
+            gate_inputs=ffn_in,
+            input_ids=decoder_segment_ids,
+            precomputed_gate_logits=precomputed_gate,
+        )
+      finally:
+        moe.EMO_LAYER_INDEX.reset(layer_idx_token)
       has_lb = self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None
       if has_lb or (self.config.use_multimodal and self.config.model_call_mode != "inference"):
         # Reference auxiliary loss adds a router z-loss: 1e-5 * mean(logsumexp(router logits)^2),
