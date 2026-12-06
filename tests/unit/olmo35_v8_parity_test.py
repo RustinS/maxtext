@@ -32,12 +32,14 @@ import os
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
+import functools  # pylint: disable=wrong-import-position
 import tempfile  # pylint: disable=wrong-import-position
 import types  # pylint: disable=wrong-import-position
 import unittest  # pylint: disable=wrong-import-position
 
 from flax import nnx  # pylint: disable=wrong-import-position
 import jax  # pylint: disable=wrong-import-position
+from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask  # pylint: disable=wrong-import-position
 import jax.numpy as jnp  # pylint: disable=wrong-import-position
 from jax.sharding import Mesh, PartitionSpec as P  # pylint: disable=wrong-import-position
 import numpy as np  # pylint: disable=wrong-import-position
@@ -47,6 +49,8 @@ import torch.nn.functional as F  # pylint: disable=wrong-import-position
 
 from maxtext.common.common_types import ShardMode  # pylint: disable=wrong-import-position
 from maxtext.input_pipeline import olmo_mm_data_processing as mm  # pylint: disable=wrong-import-position
+from maxtext.kernels.attention import splash_attention_kernel as maxtext_splash_kernel  # pylint: disable=wrong-import-position
+from maxtext.layers import attention_op  # pylint: disable=wrong-import-position
 from maxtext.layers import moe  # pylint: disable=wrong-import-position
 from maxtext.models import olmoe3  # pylint: disable=wrong-import-position
 from maxtext.models import olmoe3_vision  # pylint: disable=wrong-import-position
@@ -795,6 +799,276 @@ class Commit3BranchedEmoAndMaskingTest(unittest.TestCase):
     val_d, grad_d = jax.jit(jax.value_and_grad(_sharded_lb_density))(logits_jax)
     np.testing.assert_allclose(float(val_d), ref_val, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(np.asarray(grad_d), ref_grad, rtol=1e-5, atol=1e-6)
+
+  def _make_v8_attention_fixture(self, seq_len: int = 256):
+    # Packed 2-row v8 fixture with bidirectional image spans crossing 128-token block boundaries,
+    # prefixed & prefixless sibling branches, multiple documents, and trailing padding.
+    seg = np.zeros((2, seq_len), dtype=np.int32)
+    sub = np.zeros((2, seq_len), dtype=np.int32)
+    img = np.zeros((2, seq_len), dtype=np.int32)
+
+    # Row 0: doc 1 [0:220] = prefix [0:100] (img span 1 [20:70]), branch 1 [100:180] (img span 2 [110:155]
+    #        crossing the 128 block boundary!), branch 2 [180:220] (img span 3 [190:205]);
+    #        doc 2 [220:245] unbranched (img span 4 [225:235]); pad [245:256] (seg=0, sub=0, img=0).
+    seg[0, :220] = 1
+    seg[0, 220:245] = 2
+    sub[0, :100] = 10000
+    sub[0, 100:180] = 1
+    sub[0, 180:220] = 2
+    img[0, 20:70] = 1
+    img[0, 110:155] = 2
+    img[0, 190:205] = 3
+    img[0, 225:235] = 4
+
+    # Row 1: doc 1 [0:140] = prefixless branch 1 [0:64] (img span 1 [10:40]) +
+    #        branch 2 [64:140] (img span 2 [120:136] crossing 128!);
+    #        doc 2 [140:256] = prefix [140:180] + branch 1 [180:215] + branch 2 [215:256].
+    seg[1, :140] = 1
+    seg[1, 140:] = 2
+    sub[1, :64] = 1
+    sub[1, 64:140] = 2
+    sub[1, 140:180] = 10000
+    sub[1, 180:215] = 1
+    sub[1, 215:] = 2
+    img[1, 10:40] = 1
+    img[1, 120:136] = 2
+    img[1, 150:172] = 3
+    return seg, sub, img
+
+  def _pytorch_v8_attention_ref(self, q_np, k_np, v_np, do_np, seg_np, sub_np, img_np):
+    """Exact PyTorch FlexAttentionBackend._build_mask_mod reference (q/k/v: [B, H, S, D])."""
+    q_pt = torch.tensor(q_np, dtype=torch.float32, requires_grad=True)
+    k_pt = torch.tensor(k_np, dtype=torch.float32, requires_grad=True)
+    v_pt = torch.tensor(v_np, dtype=torch.float32, requires_grad=True)
+    do_pt = torch.tensor(do_np, dtype=torch.float32)
+
+    _, h_q, s, _ = q_pt.shape
+    h_kv = k_pt.shape[1]
+    rep = h_q // h_kv
+    k_rep = k_pt.repeat_interleave(rep, dim=1)
+    v_rep = v_pt.repeat_interleave(rep, dim=1)
+
+    q_idx = torch.arange(s)[None, :, None]
+    kv_idx = torch.arange(s)[None, None, :]
+    seg_t = torch.tensor(seg_np, dtype=torch.long)
+    sub_t = torch.tensor(sub_np, dtype=torch.long)
+    img_t = torch.tensor(img_np, dtype=torch.long)
+
+    # Exact OLMo-core FlexAttentionBackend._build_mask_mod formula:
+    allow = kv_idx <= q_idx
+    allow = allow | ((img_t[:, :, None] > 0) & (img_t[:, :, None] == img_t[:, None, :]))
+    allow = allow & (sub_t[:, :, None] <= sub_t[:, None, :])
+    allow = allow & (seg_t[:, :, None] == seg_t[:, None, :])
+
+    scores = torch.matmul(q_pt, k_rep.transpose(-1, -2))
+    scores = scores.masked_fill(~allow[:, None, :, :], -1e9)
+    probs = torch.softmax(scores, dim=-1)
+    out = torch.matmul(probs, v_rep)
+    loss = (out * do_pt).sum()
+    loss.backward()
+    return out.detach().numpy(), q_pt.grad.numpy(), k_pt.grad.numpy(), v_pt.grad.numpy()
+
+  def test_v8_splash_attention_fwd_and_bwd_match_pytorch_flex_mask(self):
+    seq_len = 256
+    h_q, h_kv, head_dim = 4, 2, 128
+    seg_np, sub_np, img_np = self._make_v8_attention_fixture(seq_len)
+
+    key = jax.random.PRNGKey(2026)
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+    q_np = np.asarray(jax.random.normal(k1, (2, h_q, seq_len, head_dim), dtype=jnp.float32) * 0.2)
+    k_np = np.asarray(jax.random.normal(k2, (2, h_kv, seq_len, head_dim), dtype=jnp.float32) * 0.2)
+    v_np = np.asarray(jax.random.normal(k3, (2, h_kv, seq_len, head_dim), dtype=jnp.float32) * 0.2)
+    do_np = np.asarray(jax.random.normal(k4, (2, h_q, seq_len, head_dim), dtype=jnp.float32) * 0.2)
+
+    ref_out, ref_dq, ref_dk, ref_dv = self._pytorch_v8_attention_ref(q_np, k_np, v_np, do_np, seg_np, sub_np, img_np)
+
+    q_j = jnp.asarray(q_np)
+    k_j = jnp.asarray(k_np)
+    v_j = jnp.asarray(v_np)
+    do_j = jnp.asarray(do_np)
+    seg_j = jnp.asarray(seg_np)
+    sub_j = jnp.asarray(sub_np)
+    img_j = jnp.asarray(img_np)
+
+    # Test both unfused (separate dq/dkv) and fused backward kernels, at CP=1 and CP=2!
+    mask = splash_attention_mask.CausalMask(shape=(seq_len, seq_len), offset=128)
+    multi_head_mask = splash_attention_mask.MultiHeadMask(masks=(mask,) * h_q)
+
+    for use_fused in (False, True):
+      block_sizes = maxtext_splash_kernel.BlockSizes(
+          block_q=128,
+          block_kv=128,
+          block_kv_compute=128,
+          block_q_dkv=128,
+          block_kv_dkv=128,
+          block_kv_dkv_compute=128,
+          block_q_dq=None if use_fused else 128,
+          block_kv_dq=None if use_fused else 128,
+          use_fused_bwd_kernel=use_fused,
+      )
+
+      # 1. CP=1
+      kernel_cp1 = maxtext_splash_kernel.make_splash_mha(
+          mask=multi_head_mask,
+          head_shards=1,
+          q_seq_shards=1,
+          block_sizes=block_sizes,
+          interpret=True,
+      )
+
+      def _loss_cp1(q_in, k_in, v_in, kern=kernel_cp1):
+        seg_t = maxtext_splash_kernel.SegmentIds(seg_j, seg_j)
+        extra = maxtext_splash_kernel.V8MaskIds(img_j, img_j, sub_j, sub_j)
+        out = jax.vmap(kern, in_axes=(0, 0, 0, 0, 0))(q_in, k_in, v_in, seg_t, extra)
+        return jnp.sum(out * do_j), out
+
+      (_, out_cp1), (dq_cp1, dk_cp1, dv_cp1) = jax.value_and_grad(_loss_cp1, argnums=(0, 1, 2), has_aux=True)(
+          q_j, k_j, v_j
+      )
+      np.testing.assert_allclose(np.asarray(out_cp1), ref_out, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dq_cp1), ref_dq, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dk_cp1), ref_dk, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dv_cp1), ref_dv, rtol=1e-4, atol=1e-4)
+
+      # 2. CP=2 sharded Q (and sharded q_img, q_sub, q_seg) via shard_map on mesh_dp2_cp2!
+      kernel_cp2 = maxtext_splash_kernel.make_splash_mha(
+          mask=multi_head_mask,
+          head_shards=1,
+          q_seq_shards=2,
+          block_sizes=block_sizes,
+          interpret=True,
+      )
+      kernel_spec = kernel_cp2.manual_sharding_spec(jax.sharding.NamedSharding(self.mesh_dp2_cp2, P(None, "context")))
+
+      def _fwd_cp2(q_in, k_in, v_in, kern=kernel_cp2, k_spec=kernel_spec):
+        @functools.partial(
+            jax.shard_map,
+            mesh=self.mesh_dp2_cp2,
+            in_specs=(
+                P("data", None, "context", None),
+                P("data", None, None, None),
+                P("data", None, None, None),
+                P("data", "context"),
+                P("data", None),
+                P("data", "context"),
+                P("data", None),
+                P("data", "context"),
+                P("data", None),
+                k_spec,
+            ),
+            out_specs=P("data", None, "context", None),
+            check_vma=False,
+        )
+        def _body(q_l, k_l, v_l, sq, skv, iq, ikv, subq, subkv, k_lcl):
+          seg_t = maxtext_splash_kernel.SegmentIds(sq, skv)
+          extra = maxtext_splash_kernel.V8MaskIds(iq, ikv, subq, subkv)
+          return jax.vmap(k_lcl, in_axes=(0, 0, 0, 0, 0))(q_l, k_l, v_l, seg_t, extra)
+
+        return _body(q_in, k_in, v_in, seg_j, seg_j, img_j, img_j, sub_j, sub_j, kern)
+
+      def _loss_cp2(q_in, k_in, v_in):
+        out = _fwd_cp2(q_in, k_in, v_in)
+        return jnp.sum(out * do_j), out
+
+      (_, out_cp2), (dq_cp2, dk_cp2, dv_cp2) = jax.jit(
+          jax.value_and_grad(_loss_cp2, argnums=(0, 1, 2), has_aux=True)
+      )(q_j, k_j, v_j)
+      np.testing.assert_allclose(np.asarray(out_cp2), ref_out, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dq_cp2), ref_dq, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dk_cp2), ref_dk, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dv_cp2), ref_dv, rtol=1e-4, atol=1e-4)
+
+  def test_attention_op_dot_product_v8_mask_matches_pytorch(self):
+    seq_len = 64
+    h_q, h_kv, head_dim = 4, 2, 16
+    seg_np = np.zeros((2, seq_len), dtype=np.int32)
+    sub_np = np.zeros((2, seq_len), dtype=np.int32)
+    img_np = np.zeros((2, seq_len), dtype=np.int32)
+    seg_np[0, :52] = 1
+    seg_np[0, 52:60] = 2
+    sub_np[0, :20] = 10000
+    sub_np[0, 20:36] = 1
+    sub_np[0, 36:52] = 2
+    img_np[0, 5:14] = 1
+    img_np[0, 24:32] = 2
+    img_np[0, 53:58] = 3
+    seg_np[1, :30] = 1
+    seg_np[1, 30:] = 2
+    sub_np[1, :15] = 1
+    sub_np[1, 15:30] = 2
+    sub_np[1, 30:44] = 10000
+    sub_np[1, 44:54] = 1
+    sub_np[1, 54:] = 2
+    img_np[1, 3:10] = 1
+    img_np[1, 32:40] = 2
+
+    key = jax.random.PRNGKey(77)
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+    q_bshd = np.asarray(jax.random.normal(k1, (2, seq_len, h_q, head_dim), dtype=jnp.float32) * 0.25)
+    k_bshd = np.asarray(jax.random.normal(k2, (2, seq_len, h_kv, head_dim), dtype=jnp.float32) * 0.25)
+    v_bshd = np.asarray(jax.random.normal(k3, (2, seq_len, h_kv, head_dim), dtype=jnp.float32) * 0.25)
+    do_bshd = np.asarray(jax.random.normal(k4, (2, seq_len, h_q, head_dim), dtype=jnp.float32) * 0.25)
+
+    ref_out, ref_dq, ref_dk, ref_dv = self._pytorch_v8_attention_ref(
+        np.transpose(q_bshd, (0, 2, 1, 3)),
+        np.transpose(k_bshd, (0, 2, 1, 3)),
+        np.transpose(v_bshd, (0, 2, 1, 3)),
+        np.transpose(do_bshd, (0, 2, 1, 3)),
+        seg_np,
+        sub_np,
+        img_np,
+    )
+
+    cfg = types.SimpleNamespace(
+        attention_type="global",
+        use_mla_absorbed_mqa=False,
+        causal_block_size=None,
+        context_parallel_strategy="all_gather",
+        context_parallel_load_balance=False,
+        context_sharding="context",
+        ulysses_context_sharding="",
+        use_tokamax_splash=False,
+        use_jax_splash=False,
+        shard_mode=ShardMode.AUTO,
+        debug_sharding=False,
+        ici_context_autoregressive_parallelism=0,
+        matmul_precision="default",
+        moba=False,
+        olmo_splash_bidir_offset=5120,
+    )
+    mesh1 = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape((1,)), ("data",))
+    op = attention_op.AttentionOp(
+        config=cfg,
+        mesh=mesh1,
+        attention_kernel="dot_product",
+        max_target_length=seq_len,
+        num_query_heads=h_q,
+        num_kv_heads=h_kv,
+        float32_qk_product=True,
+        float32_logits=True,
+        dtype=jnp.float32,
+    )
+
+    def _dot_loss(q_in, k_in, v_in):
+      out = op(
+          query=q_in,
+          key=k_in,
+          value=v_in,
+          decoder_segment_ids=jnp.asarray(seg_np),
+          inputs_positions=None,
+          model_mode="train",
+          image_span_ids=jnp.asarray(img_np),
+          subsegment_ids=jnp.asarray(sub_np),
+      )
+      return jnp.sum(out * jnp.asarray(do_bshd)), out
+
+    (_, out_j), (dq_j, dk_j, dv_j) = jax.value_and_grad(_dot_loss, argnums=(0, 1, 2), has_aux=True)(
+        jnp.asarray(q_bshd), jnp.asarray(k_bshd), jnp.asarray(v_bshd)
+    )
+    np.testing.assert_allclose(np.asarray(out_j), np.transpose(ref_out, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(dq_j), np.transpose(ref_dq, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(dk_j), np.transpose(ref_dk, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(dv_j), np.transpose(ref_dv, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

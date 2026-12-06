@@ -4253,6 +4253,13 @@ class VisionTower(BaseModel):
           "router_token_mask exclusion, and branched KDA."
       ),
   )
+  olmo_splash_bidir_offset: int = Field(
+      5120,
+      description=(
+          "Upper-diagonal static CausalMask offset (tokens) in Splash Attention when OLMo 3.5 v8 "
+          "bidirectional image spans are active. Must be >= max contiguous image span length."
+      ),
+  )
   olmo_max_crops_per_seq: int = Field(
       64,
       description="Maximum number of 378x378 image crops per packed sequence for OLMo 3.5 multimodal training.",

@@ -1623,6 +1623,8 @@ class OLMoE3Attention(nnx.Module):
       olmo_v8_meta=None,
   ):
     ssmax_positions = olmo_v8_meta.get("ssmax_positions") if olmo_v8_meta is not None else None
+    image_span_ids = olmo_v8_meta.get("image_span_ids") if olmo_v8_meta is not None else None
+    subsegment_ids = olmo_v8_meta.get("subsegment_ids") if olmo_v8_meta is not None else None
     return self.attention(
         inputs_q=inputs,
         inputs_kv=inputs,
@@ -1633,6 +1635,8 @@ class OLMoE3Attention(nnx.Module):
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
         ssmax_positions=ssmax_positions,
+        image_span_ids=image_span_ids,
+        subsegment_ids=subsegment_ids,
     )
 
 

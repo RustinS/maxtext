@@ -1126,6 +1126,8 @@ class Attention(nnx.Module):
       shared_key: Array | None = None,
       shared_value: Array | None = None,
       ssmax_positions: Array | None = None,
+      image_span_ids: Array | None = None,
+      subsegment_ids: Array | None = None,
   ):
     """Applies Attention on the input data.
 
@@ -1307,6 +1309,8 @@ class Attention(nnx.Module):
           previous_chunk,
           bidirectional_mask,
           self.sinks,
+          image_span_ids=image_span_ids,
+          subsegment_ids=subsegment_ids,
       )
     out = jax.ad_checkpoint.checkpoint_name(out, "attention_out")
     if model_mode == MODEL_MODE_PREFILL:
