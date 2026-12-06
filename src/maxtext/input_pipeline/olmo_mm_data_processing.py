@@ -517,6 +517,13 @@ _V8_MASKING_KEYS = (
     "emo_segment_ids",
     "emo_branch_prefix_end",
 )
+_KDA_BRANCH_KEYS = (
+    "kda_conv_prev_idx",
+    "kda_gather_idx",
+    "kda_scatter_idx",
+    "kda_resets",
+    "kda_branch_ops",
+)
 
 
 def _iter_validated_examples_np(
@@ -669,6 +676,154 @@ def build_v8_masking_metadata(
   }
 
 
+def build_kda_branch_plan_np(
+    doc_ids: np.ndarray,
+    subsegment_ids: np.ndarray,
+    *,
+    chunk_size: int = 128,
+    pad_tokens: int = 65536,
+    conv_size: int = 4,
+    attend_all_subsegment_id: int = _ATTEND_ALL_SUBSEGMENT_ID,
+) -> dict[str, np.ndarray]:
+  """Build exact zero-sequence-modification chunk-aligned KDA branch & conv plan on CPU.
+
+  Produces:
+    - ``kda_conv_prev_idx``: ``int32[B, T, conv_size - 1]`` lag indices in ``[0, T]`` (``T`` = zero sentinel),
+      where tap ``k`` reads lag ``(conv_size - 1 - k)``; prefixed sibling branches read the last
+      ``conv_size - 1`` tokens of their shared prefix.
+    - ``kda_gather_idx``: ``int32[B, T_kda]`` mapping each chunk-aligned KDA slot to original token index or
+      zero sentinel ``T``.
+    - ``kda_scatter_idx``: ``int32[B, T]`` mapping each original token back to its slot in ``[0, T_kda)``.
+    - ``kda_resets``: ``int32[B, T_kda]`` ``0/1`` KDA state resets.
+    - ``kda_branch_ops``: ``int32[B, T_kda // chunk_size]`` per-chunk bitmask (``1`` = load saved prefix state,
+      ``2`` = save post-chunk prefix state).
+  """
+  bsz, seq_len = doc_ids.shape
+  c = int(chunk_size)
+  pad_t = int(pad_tokens)
+  if c <= 0:
+    raise ValueError(f"chunk_size must be positive, got {c}.")
+  if pad_t < 0 or (seq_len + pad_t) % c != 0:
+    raise ValueError(
+        f"seq_len + olmo_kda_branch_pad_tokens ({seq_len} + {pad_t}) must be a multiple of gdn_chunk_size={c}."
+    )
+  t_kda = seq_len + pad_t
+  n_kda = t_kda // c
+  lags = max(int(conv_size) - 1, 0)
+
+  conv_prev_idx = np.full((bsz, seq_len, lags), seq_len, dtype=np.int32)
+  gather_idx = np.full((bsz, t_kda), seq_len, dtype=np.int32)
+  scatter_idx = np.zeros((bsz, seq_len), dtype=np.int32)
+  resets = np.zeros((bsz, t_kda), dtype=np.int32)
+  branch_ops = np.zeros((bsz, n_kda), dtype=np.int32)
+
+  def _fill_conv_run(row_idx: int, start: int, end: int, prefix_start: int = -1, prefix_end: int = -1):
+    length = end - start
+    if length <= 0 or lags == 0:
+      return
+    pos = np.arange(length, dtype=np.int32)
+    p_len = (prefix_end - prefix_start) if prefix_end > prefix_start >= 0 else 0
+    for tap in range(lags):
+      lag = lags - tap
+      rel = pos - lag
+      idx = np.where(rel >= 0, start + rel, seq_len).astype(np.int32)
+      if p_len > 0:
+        p_pos = prefix_end + rel
+        from_prefix = (rel < 0) & (p_pos >= prefix_start)
+        idx = np.where(from_prefix, p_pos, idx).astype(np.int32)
+      conv_prev_idx[row_idx, start:end, tap] = idx
+
+  cursors = [0] * bsz
+  for b, root_start, root_end, branches in _iter_validated_examples_np(
+      subsegment_ids, doc_ids, attend_all_subsegment_id=attend_all_subsegment_id
+  ):
+    if branches is None:
+      length = root_end - root_start
+      if length <= 0:
+        continue
+      _fill_conv_run(b, root_start, root_end)
+      cur = cursors[b]
+      if cur + length > t_kda:
+        raise ValueError(
+            f"Branched KDA layout overflowed T_kda={t_kda} (seq_len={seq_len} + pad={pad_t}) on row {b}. "
+            "Increase olmo_kda_branch_pad_tokens."
+        )
+      resets[b, cur] = 1
+      gather_idx[b, cur : cur + length] = np.arange(root_start, root_end, dtype=np.int32)
+      scatter_idx[b, root_start:root_end] = np.arange(cur, cur + length, dtype=np.int32)
+      cursors[b] = cur + length
+      continue
+
+    has_prefix = root_end > root_start
+    if not has_prefix:
+      for b_start, b_end in branches:
+        b_len = b_end - b_start
+        if b_len <= 0:
+          continue
+        _fill_conv_run(b, b_start, b_end)
+        cur = cursors[b]
+        if cur + b_len > t_kda:
+          raise ValueError(
+              f"Branched KDA layout overflowed T_kda={t_kda} (seq_len={seq_len} + pad={pad_t}) on row {b}. "
+              "Increase olmo_kda_branch_pad_tokens."
+          )
+        resets[b, cur] = 1
+        gather_idx[b, cur : cur + b_len] = np.arange(b_start, b_end, dtype=np.int32)
+        scatter_idx[b, b_start:b_end] = np.arange(cur, cur + b_len, dtype=np.int32)
+        cursors[b] = cur + b_len
+      continue
+
+    # Prefixed multi-branch example: pad prefix tail to chunk boundary with zero sentinels so S_{p_end}
+    # sits cleanly at chunk end (`save_after`), then start each sibling branch on a chunk boundary (`load_saved`).
+    p_len = root_end - root_start
+    _fill_conv_run(b, root_start, root_end)
+    cur = cursors[b]
+    p_end_cur = cur + p_len
+    p_chunk_end = ((p_end_cur + c - 1) // c) * c
+    if p_chunk_end > t_kda:
+      raise ValueError(
+          f"Branched KDA layout overflowed T_kda={t_kda} (seq_len={seq_len} + pad={pad_t}) on row {b}. "
+          "Increase olmo_kda_branch_pad_tokens."
+      )
+    resets[b, cur] = 1
+    gather_idx[b, cur:p_end_cur] = np.arange(root_start, root_end, dtype=np.int32)
+    scatter_idx[b, root_start:root_end] = np.arange(cur, p_end_cur, dtype=np.int32)
+    p_chunk_idx = (p_chunk_end // c) - 1
+    branch_ops[b, p_chunk_idx] |= 2
+    cur = p_chunk_end
+
+    for b_start, b_end in branches:
+      b_len = b_end - b_start
+      if b_len <= 0:
+        continue
+      _fill_conv_run(b, b_start, b_end, prefix_start=root_start, prefix_end=root_end)
+      b_end_cur = cur + b_len
+      b_chunk_end = ((b_end_cur + c - 1) // c) * c
+      if b_chunk_end > t_kda:
+        raise ValueError(
+            f"Branched KDA layout overflowed T_kda={t_kda} (seq_len={seq_len} + pad={pad_t}) on row {b}. "
+            "Increase olmo_kda_branch_pad_tokens."
+        )
+      b_chunk_idx = cur // c
+      branch_ops[b, b_chunk_idx] |= 1
+      gather_idx[b, cur:b_end_cur] = np.arange(b_start, b_end, dtype=np.int32)
+      scatter_idx[b, b_start:b_end] = np.arange(cur, b_end_cur, dtype=np.int32)
+      cur = b_chunk_end
+    cursors[b] = cur
+
+  for b in range(bsz):
+    if cursors[b] < t_kda:
+      resets[b, cursors[b]] = 1
+
+  return {
+      "kda_conv_prev_idx": conv_prev_idx,
+      "kda_gather_idx": gather_idx,
+      "kda_scatter_idx": scatter_idx,
+      "kda_resets": resets,
+      "kda_branch_ops": branch_ops,
+  }
+
+
 def olmo_core_batch_to_maxtext_batch(
     batch: dict[str, Any],
     *,
@@ -685,6 +840,9 @@ def olmo_core_batch_to_maxtext_batch(
     use_loss_weights: bool = True,
     include_router_token_mask: bool = True,
     include_v8_masking: bool = False,
+    kda_chunk_size: int = 128,
+    kda_branch_pad_tokens: Optional[int] = None,
+    kda_conv_size: int = 4,
 ) -> dict[str, np.ndarray]:
   """Convert an ``OLMo-core`` multimodal collator/loader batch into an exact MaxText training batch.
 
@@ -868,15 +1026,24 @@ def olmo_core_batch_to_maxtext_batch(
   if include_router_token_mask:
     out["router_token_mask"] = valid_token.astype(np.int32)
   if include_v8_masking:
-    out.update(
-        build_v8_masking_metadata(
-            raw_doc=raw_doc,
-            raw_subseg=raw_subseg,
-            raw_tok_type=raw_tok_type,
-            positions=positions,
-            doc_rel_pos=doc_rel_pos,
-        )
+    v8_meta = build_v8_masking_metadata(
+        raw_doc=raw_doc,
+        raw_subseg=raw_subseg,
+        raw_tok_type=raw_tok_type,
+        positions=positions,
+        doc_rel_pos=doc_rel_pos,
     )
+    out.update(v8_meta)
+    if kda_branch_pad_tokens is not None:
+      out.update(
+          build_kda_branch_plan_np(
+              doc_ids=inputs_segmentation,
+              subsegment_ids=v8_meta["subsegment_ids"],
+              chunk_size=kda_chunk_size,
+              pad_tokens=kda_branch_pad_tokens,
+              conv_size=kda_conv_size,
+          )
+      )
   return out
 
 
@@ -1205,6 +1372,9 @@ def load_maxtext_batch_npz(
     use_loss_weights: bool = True,
     include_router_token_mask: bool = True,
     include_v8_masking: bool = False,
+    kda_chunk_size: int = 128,
+    kda_branch_pad_tokens: Optional[int] = None,
+    kda_conv_size: int = 4,
 ) -> dict[str, np.ndarray]:
   """Load a pre-exported ``.npz`` batch from local disk or GCS and pad vision arrays to config caps."""
   sl = row_slice if row_slice is not None else slice(None)
@@ -1222,6 +1392,16 @@ def load_maxtext_batch_npz(
       include_v8_masking=include_v8_masking,
   )
   if fast_loaded is not None:
+    if include_v8_masking and kda_branch_pad_tokens is not None:
+      fast_loaded.update(
+          build_kda_branch_plan_np(
+              doc_ids=fast_loaded["inputs_segmentation"],
+              subsegment_ids=fast_loaded["subsegment_ids"],
+              chunk_size=kda_chunk_size,
+              pad_tokens=kda_branch_pad_tokens,
+              conv_size=kda_conv_size,
+          )
+      )
     return fast_loaded
   npz_source: Any = path_str if not path_str.startswith("gs://") else io.BytesIO(p_obj.read_bytes())
   with np.load(npz_source, allow_pickle=False) as z:
@@ -1313,6 +1493,16 @@ def load_maxtext_batch_npz(
           out[k] = np.asarray(z[k][sl], dtype=np.int32)
         else:
           out[k] = defaults[k]
+      if kda_branch_pad_tokens is not None:
+        out.update(
+            build_kda_branch_plan_np(
+                doc_ids=out["inputs_segmentation"],
+                subsegment_ids=out["subsegment_ids"],
+                chunk_size=kda_chunk_size,
+                pad_tokens=kda_branch_pad_tokens,
+                conv_size=kda_conv_size,
+            )
+        )
   return out
 
 
@@ -1482,6 +1672,9 @@ class _PreExportedNpzHostLoader:
       use_loss_weights: bool,
       initial_batch_step: int = 0,
       include_v8_masking: bool = False,
+      kda_chunk_size: int = 128,
+      kda_branch_pad_tokens: Optional[int] = None,
+      kda_conv_size: int = 4,
   ):
     root = epath.Path(batches_dir)
     if not root.exists():
@@ -1496,6 +1689,9 @@ class _PreExportedNpzHostLoader:
     self._dtype_mm = dtype_mm
     self._use_loss_weights = bool(use_loss_weights)
     self._include_v8_masking = bool(include_v8_masking)
+    self._kda_chunk_size = int(kda_chunk_size)
+    self._kda_branch_pad_tokens = kda_branch_pad_tokens
+    self._kda_conv_size = int(kda_conv_size)
     self._step = int(initial_batch_step)
     self._shard_count = int(shard_count)
     self._per_host_batch = int(per_host_batch)
@@ -1520,6 +1716,9 @@ class _PreExportedNpzHostLoader:
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
         include_v8_masking=self._include_v8_masking,
+        kda_chunk_size=self._kda_chunk_size,
+        kda_branch_pad_tokens=self._kda_branch_pad_tokens,
+        kda_conv_size=self._kda_conv_size,
     )
     if batch["inputs"].shape[0] != self._per_host_batch:
       raise ValueError(
@@ -1568,6 +1767,9 @@ class _LiveMixtureHostLoader:
       pack_buffer_size: Optional[int] = None,
       loader_state_checkpoint_dir: str = "",
       include_v8_masking: bool = False,
+      kda_chunk_size: int = 128,
+      kda_branch_pad_tokens: Optional[int] = None,
+      kda_conv_size: int = 4,
   ):
     # Rows of each rank batch this host keeps (None: all). See OLMO_MM_LOADER_WORLD in _make_mm_loader_for_host.
     self._row_slice = row_slice
@@ -1626,6 +1828,9 @@ class _LiveMixtureHostLoader:
     self._reset_positions = bool(reset_positions_on_segment)
     self._use_loss_weights = bool(use_loss_weights)
     self._include_v8_masking = bool(include_v8_masking)
+    self._kda_chunk_size = int(kda_chunk_size)
+    self._kda_branch_pad_tokens = kda_branch_pad_tokens
+    self._kda_conv_size = int(kda_conv_size)
 
   def __iter__(self):
     return self
@@ -1646,6 +1851,9 @@ class _LiveMixtureHostLoader:
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
         include_v8_masking=self._include_v8_masking,
+        kda_chunk_size=self._kda_chunk_size,
+        kda_branch_pad_tokens=self._kda_branch_pad_tokens,
+        kda_conv_size=self._kda_conv_size,
     )
     if self._row_slice is not None:
       rank_rows = next(iter(out.values())).shape[0]
@@ -1674,6 +1882,9 @@ class _ProducerNpzHostLoader:
       dtype_mm: Any,
       use_loss_weights: bool,
       include_v8_masking: bool = False,
+      kda_chunk_size: int = 128,
+      kda_branch_pad_tokens: Optional[int] = None,
+      kda_conv_size: int = 4,
   ):
     import concurrent.futures  # pylint: disable=import-outside-toplevel
     import subprocess  # pylint: disable=import-outside-toplevel
@@ -1711,6 +1922,9 @@ class _ProducerNpzHostLoader:
     self._dtype_mm = dtype_mm
     self._use_loss_weights = bool(use_loss_weights)
     self._include_v8_masking = bool(include_v8_masking)
+    self._kda_chunk_size = int(kda_chunk_size)
+    self._kda_branch_pad_tokens = kda_branch_pad_tokens
+    self._kda_conv_size = int(kda_conv_size)
     self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     self._pending = None
 
@@ -1738,6 +1952,9 @@ class _ProducerNpzHostLoader:
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
         include_v8_masking=self._include_v8_masking,
+        kda_chunk_size=self._kda_chunk_size,
+        kda_branch_pad_tokens=self._kda_branch_pad_tokens,
+        kda_conv_size=self._kda_conv_size,
     )
     os.remove(path)
     return batch
@@ -1799,10 +2016,16 @@ class _TrainedRowsHostLoader:
 
   def __next__(self) -> dict[str, np.ndarray]:
     batch = next(self._inner)
+    seq_len = int(batch["inputs"].shape[1]) if "inputs" in batch else 0
     out = {}
     for name, arr in batch.items():
       arr = np.asarray(arr)
-      fill_val = -1 if name == "emo_branch_prefix_end" else 0
+      if name == "emo_branch_prefix_end":
+        fill_val = -1
+      elif name in ("kda_conv_prev_idx", "kda_gather_idx"):
+        fill_val = seq_len
+      else:
+        fill_val = 0
       full = np.full((len(self._take),) + arr.shape[1:], fill_val, dtype=arr.dtype)
       full[self._real] = arr[self._take[self._real]]
       out[name] = full
@@ -1849,6 +2072,11 @@ def _make_mm_loader_for_host(
   n_crops, n_pooled, n_patches, patch_dim, pool_size = _resolve_vision_caps(config)
   use_loss_weights = bool(getattr(config, "olmo_use_loss_weights", False))
   include_v8_masking = bool(getattr(config, "olmo_v8_multimodal_masking", False))
+  kda_chunk_size = int(getattr(config, "gdn_chunk_size", 128))
+  kda_branch_pad_tokens = (
+      int(getattr(config, "olmo_kda_branch_pad_tokens", 65536)) if include_v8_masking else None
+  )
+  kda_conv_size = int(getattr(config, "gdn_conv_kernel_dim", 4))
   resumed_step = 0 if is_eval else _detect_resumed_step(config)
 
   batches_dir = (getattr(config, "olmo_mm_batches_dir", "") or "").strip()
@@ -1870,6 +2098,9 @@ def _make_mm_loader_for_host(
         use_loss_weights=use_loss_weights,
         initial_batch_step=resumed_step,
         include_v8_masking=include_v8_masking,
+        kda_chunk_size=kda_chunk_size,
+        kda_branch_pad_tokens=kda_branch_pad_tokens,
+        kda_conv_size=kda_conv_size,
     )
 
   if not cfg_path:
@@ -1967,6 +2198,9 @@ def _make_mm_loader_for_host(
       seed_offset=0x1F1F1F1F if is_eval else 0,
       initial_batch_step=resumed_step,
       include_v8_masking=include_v8_masking,
+      kda_chunk_size=kda_chunk_size,
+      kda_branch_pad_tokens=kda_branch_pad_tokens,
+      kda_conv_size=kda_conv_size,
     )
 
   if os.environ.get("OLMO_MM_PRODUCER", "0") == "1":
@@ -2025,6 +2259,9 @@ def _make_mm_loader_for_host(
         dtype_mm=config.dtype_mm,
         use_loss_weights=use_loss_weights,
         include_v8_masking=include_v8_masking,
+        kda_chunk_size=kda_chunk_size,
+        kda_branch_pad_tokens=kda_branch_pad_tokens,
+        kda_conv_size=kda_conv_size,
     )
   elif host_ranks is None:
     loader = build_live(shard_index)

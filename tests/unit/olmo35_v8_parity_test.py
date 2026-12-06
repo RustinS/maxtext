@@ -50,6 +50,7 @@ import torch.nn.functional as F  # pylint: disable=wrong-import-position
 from maxtext.common.common_types import ShardMode  # pylint: disable=wrong-import-position
 from maxtext.input_pipeline import olmo_mm_data_processing as mm  # pylint: disable=wrong-import-position
 from maxtext.kernels.attention import splash_attention_kernel as maxtext_splash_kernel  # pylint: disable=wrong-import-position
+from maxtext.kernels import kda  # pylint: disable=wrong-import-position
 from maxtext.layers import attention_op  # pylint: disable=wrong-import-position
 from maxtext.layers import moe  # pylint: disable=wrong-import-position
 from maxtext.models import olmoe3  # pylint: disable=wrong-import-position
@@ -1069,6 +1070,356 @@ class Commit3BranchedEmoAndMaskingTest(unittest.TestCase):
     np.testing.assert_allclose(np.asarray(dq_j), np.transpose(ref_dq, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(dk_j), np.transpose(ref_dk, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(dv_j), np.transpose(ref_dv, (0, 2, 1, 3)), rtol=1e-5, atol=1e-5)
+
+
+class Commit5BranchedKdaTest(unittest.TestCase):
+  """Tests exact branched conv1d, branched chunk_kda (fwd+bwd), and OLMoE3KimiDeltaAttention CP=1/2/4."""
+
+  def _make_branched_kda_fixture(self, seq_len: int = 256):
+    # Packed 2-row sequence covering mid-chunk prefix starts, multi-chunk prefixes, multi-chunk branches,
+    # multiple prefixed branched docs in the same row (testing s_saved/r_saved overwrite/reset),
+    # tiny prefix (< conv_size), prefixless branches, unbranched docs, and trailing padding.
+    doc = np.zeros((2, seq_len), dtype=np.int32)
+    sub = np.zeros((2, seq_len), dtype=np.int32)
+
+    # Row 0:
+    # - doc 1 [0:30]: unbranched (ends mid-chunk for C=64)
+    # - doc 2 [30:175]: prefix [30:55] + branch 1 [55:130] (len 75 > 64!) + branch 2 [130:155] + branch 3 [155:175]
+    # - doc 3 [175:235]: prefixless branch 1 [175:205] + branch 2 [205:235]
+    # - doc 4 [235:256]: trailing padding run
+    doc[0, 0:30] = 1
+    doc[0, 30:175] = 2
+    sub[0, 30:55] = 10000
+    sub[0, 55:130] = 1
+    sub[0, 130:155] = 2
+    sub[0, 155:175] = 3
+    doc[0, 175:235] = 3
+    sub[0, 175:205] = 1
+    sub[0, 205:235] = 2
+    doc[0, 235:256] = 4
+
+    # Row 1:
+    # - doc 1 [0:165]: multi-chunk prefix [0:85] (len 85 > 64!) + branch 1 [85:125] + branch 2 [125:165]
+    # - doc 2 [165:225]: second prefixed branched doc in same row, tiny prefix [165:167] (len 2 < conv_size-1!)
+    #                    + branch 1 [167:195] + branch 2 [195:225]
+    # - doc 3 [225:256]: unbranched doc
+    doc[1, 0:165] = 1
+    sub[1, 0:85] = 10000
+    sub[1, 85:125] = 1
+    sub[1, 125:165] = 2
+    doc[1, 165:225] = 2
+    sub[1, 165:167] = 10000
+    sub[1, 167:195] = 1
+    sub[1, 195:225] = 2
+    doc[1, 225:256] = 3
+    return doc, sub
+
+  @staticmethod
+  def _tree_delta_rule_ref(q, k, v, log_decay, beta, doc_np, sub_np):
+    """Exact differentiable step-by-step independent-branch KDA recurrence reference in fp32."""
+    bsz, seq_len, heads, dv = v.shape
+    dk = q.shape[-1]
+    out_rows = []
+    for b in range(bsz):
+      row_slices = [None] * seq_len
+
+      def _run_seg(s_init, start, end):
+        q_s = q[b, start:end]
+        k_s = k[b, start:end]
+        v_s = v[b, start:end]
+        ld_s = log_decay[b, start:end]
+        bt_s = beta[b, start:end]
+
+        def step(state, inp):
+          qt, kt, vt, ldt, btt = inp
+          state = state * jnp.exp(ldt)[..., None]
+          pred = jnp.einsum("hdv,hd->hv", state, kt)
+          state = state + jnp.einsum("hd,hv->hdv", kt * btt[:, None], vt - pred)
+          ot = jnp.einsum("hdv,hd->hv", state, qt)
+          return state, ot
+
+        return jax.lax.scan(step, s_init, (q_s, k_s, v_s, ld_s, bt_s))
+
+      zero_s = jnp.zeros((heads, dk, dv), dtype=jnp.float32)
+      pieces = []
+      for _, r_start, r_end, branches in mm._iter_validated_examples_np(  # pylint: disable=protected-access
+          sub_np[b : b + 1], doc_np[b : b + 1]
+      ):
+        if branches is None:
+          if r_end > r_start:
+            _, o_r = _run_seg(zero_s, r_start, r_end)
+            pieces.append((r_start, r_end, o_r))
+        elif r_end == r_start:
+          for b_s, b_e in branches:
+            _, o_b = _run_seg(zero_s, b_s, b_e)
+            pieces.append((b_s, b_e, o_b))
+        else:
+          s_pref, o_p = _run_seg(zero_s, r_start, r_end)
+          pieces.append((r_start, r_end, o_p))
+          for b_s, b_e in branches:
+            _, o_b = _run_seg(s_pref, b_s, b_e)
+            pieces.append((b_s, b_e, o_b))
+      pieces.sort(key=lambda t: t[0])
+      out_rows.append(jnp.concatenate([p[2] for p in pieces], axis=0))
+    return jnp.stack(out_rows, axis=0)
+
+  def test_branched_causal_depthwise_conv_fwd_and_grad_match_independent_branches(self):
+    seq_len, width, conv_k = 256, 32, 4
+    doc_np, sub_np = self._make_branched_kda_fixture(seq_len)
+    plan = mm.build_kda_branch_plan_np(doc_np, sub_np, chunk_size=64, pad_tokens=384, conv_size=conv_k)
+
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(501), 3)
+    x_j = jax.random.normal(k1, (2, seq_len, width), dtype=jnp.float32) * 0.5
+    w_j = jax.random.normal(k2, (width, conv_k), dtype=jnp.float32) * 0.5
+    do_j = jax.random.normal(k3, (2, seq_len, width), dtype=jnp.float32) * 0.5
+
+    def _ref_conv(x_in, w_in):
+      rows = []
+      for b in range(2):
+        pieces = []
+        for _, r_s, r_e, branches in mm._iter_validated_examples_np(  # pylint: disable=protected-access
+            sub_np[b : b + 1], doc_np[b : b + 1]
+        ):
+          if branches is None:
+            o = olmoe3.causal_depthwise_conv(x_in[b : b + 1, r_s:r_e], w_in, None)[0]
+            pieces.append((r_s, r_e, o))
+          elif r_e == r_s:
+            for b_s, b_e in branches:
+              o = olmoe3.causal_depthwise_conv(x_in[b : b + 1, b_s:b_e], w_in, None)[0]
+              pieces.append((b_s, b_e, o))
+          else:
+            o_p = olmoe3.causal_depthwise_conv(x_in[b : b + 1, r_s:r_e], w_in, None)[0]
+            pieces.append((r_s, r_e, o_p))
+            p_len = r_e - r_s
+            for b_s, b_e in branches:
+              comb = jnp.concatenate([x_in[b : b + 1, r_s:r_e], x_in[b : b + 1, b_s:b_e]], axis=1)
+              o_b = olmoe3.causal_depthwise_conv(comb, w_in, None)[0, p_len:]
+              pieces.append((b_s, b_e, o_b))
+        pieces.sort(key=lambda t: t[0])
+        rows.append(jnp.concatenate([p[2] for p in pieces], axis=0))
+      out = jnp.stack(rows, axis=0)
+      return jnp.sum(out * do_j), out
+
+    def _got_conv(x_in, w_in):
+      out = olmoe3.branched_causal_depthwise_conv(x_in, w_in, jnp.asarray(plan["kda_conv_prev_idx"]))
+      return jnp.sum(out * do_j), out
+
+    (_, ref_out), (ref_dx, ref_dw) = jax.value_and_grad(_ref_conv, argnums=(0, 1), has_aux=True)(x_j, w_j)
+    (_, got_out), (got_dx, got_dw) = jax.value_and_grad(_got_conv, argnums=(0, 1), has_aux=True)(x_j, w_j)
+    np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_dx), np.asarray(ref_dx), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_dw), np.asarray(ref_dw), rtol=1e-5, atol=1e-5)
+
+  def test_branched_chunk_kda_fwd_and_bwd_match_independent_tree_recurrence(self):
+    seq_len, chunk_size, pad_tokens = 256, 64, 384
+    heads, dk, dv = 2, 16, 16
+    doc_np, sub_np = self._make_branched_kda_fixture(seq_len)
+    plan = mm.build_kda_branch_plan_np(doc_np, sub_np, chunk_size=chunk_size, pad_tokens=pad_tokens, conv_size=4)
+
+    keys = jax.random.split(jax.random.PRNGKey(502), 6)
+    q_raw = jax.random.normal(keys[0], (2, seq_len, heads, dk), dtype=jnp.float32)
+    k_raw = jax.random.normal(keys[1], (2, seq_len, heads, dk), dtype=jnp.float32)
+    q_j = olmoe3._l2_normalize(q_raw) * (dk**-0.5)  # pylint: disable=protected-access
+    k_j = olmoe3._l2_normalize(k_raw)  # pylint: disable=protected-access
+    v_j = jax.random.normal(keys[2], (2, seq_len, heads, dv), dtype=jnp.float32) * 0.4
+    ld_j = -jax.nn.softplus(jax.random.normal(keys[3], (2, seq_len, heads, dk), dtype=jnp.float32) - 1.5) * 0.25
+    beta_j = 1.5 * jax.nn.sigmoid(jax.random.normal(keys[4], (2, seq_len, heads), dtype=jnp.float32))
+    do_j = jax.random.normal(keys[5], (2, seq_len, heads, dv), dtype=jnp.float32) * 0.4
+
+    def _ref_loss(q_in, k_in, v_in, ld_in, bt_in):
+      out = self._tree_delta_rule_ref(q_in, k_in, v_in, ld_in, bt_in, doc_np, sub_np)
+      return jnp.sum(out * do_j), out
+
+    (_, ref_out), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+        q_j, k_j, v_j, ld_j, beta_j
+    )
+
+    gather_j = jnp.asarray(plan["kda_gather_idx"])
+    scatter_j = jnp.asarray(plan["kda_scatter_idx"])
+    resets_j = jnp.asarray(plan["kda_resets"]).astype(bool)
+    branch_ops_j = jnp.asarray(plan["kda_branch_ops"])
+
+    for layout, state_stride, save_res in (
+        ("token_major", 0, False),
+        ("token_major", 1, False),
+        ("token_major", 0, "wy"),
+        ("chunk_major", 0, False),
+        ("chunk_major", 1, False),
+    ):
+
+      def _got_loss(q_in, k_in, v_in, ld_in, bt_in, lay=layout, st=state_stride, sr=save_res):
+        q_k, k_k, v_k, ld_k, bt_k = olmoe3._pad_and_gather_kda_inputs(  # pylint: disable=protected-access
+            q_in, k_in, v_in, ld_in, bt_in, gather_j
+        )
+        out_kda = kda.chunk_kda(
+            q_k,
+            k_k,
+            v_k,
+            ld_k,
+            bt_k,
+            resets=resets_j,
+            branch_ops=branch_ops_j,
+            chunk_size=chunk_size,
+            state_dtype=jnp.float32,
+            layout=lay,
+            outer_block=16,
+            inverse_precision=jax.lax.Precision.HIGHEST,
+            output_dtype=jnp.float32,
+            save_residuals=sr,
+            state_stride=st,
+            interpret=True,
+        )
+        out = out_kda[jnp.arange(2)[:, None], scatter_j]
+        return jnp.sum(out * do_j), out
+
+      (_, got_out), got_grads = jax.jit(jax.value_and_grad(_got_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+          q_j, k_j, v_j, ld_j, beta_j
+      )
+      # Pallas KDA rounds matmul operands to bf16 internally even in state_f32 mode, matching TPU precision.
+      np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=2e-2, atol=2e-2)
+      for g_got, g_ref in zip(got_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=3e-2, atol=3e-2)
+
+  def test_olmoe3_kda_layer_branched_cp1_cp2_and_2d_ulysses_cp4_parity(self):
+    seq_len, chunk_size, pad_tokens = 128, 64, 256
+    emb_dim, heads, dk, dv = 64, 2, 128, 256
+    doc_np = np.zeros((2, seq_len), dtype=np.int32)
+    sub_np = np.zeros((2, seq_len), dtype=np.int32)
+    # Row 0: prefix [0:35] + branch 1 [35:75] + branch 2 [75:110] + unbranched [110:128]
+    doc_np[0, :110] = 1
+    sub_np[0, :35] = 10000
+    sub_np[0, 35:75] = 1
+    sub_np[0, 75:110] = 2
+    doc_np[0, 110:] = 2
+    # Row 1: unbranched [0:20] + prefix [20:50] + branch 1 [50:90] + branch 2 [90:128]
+    doc_np[1, :20] = 1
+    doc_np[1, 20:] = 2
+    sub_np[1, 20:50] = 10000
+    sub_np[1, 50:90] = 1
+    sub_np[1, 90:] = 2
+
+    plan = mm.build_kda_branch_plan_np(doc_np, sub_np, chunk_size=chunk_size, pad_tokens=pad_tokens, conv_size=4)
+    meta_j = {k: jnp.asarray(v) for k, v in plan.items()}
+    seg_j = jnp.asarray(doc_np)
+
+    k1, k2 = jax.random.split(jax.random.PRNGKey(503), 2)
+    x_j = jax.random.normal(k1, (2, seq_len, emb_dim), dtype=jnp.float32) * 0.3
+    do_j = jax.random.normal(k2, (2, seq_len, emb_dim), dtype=jnp.float32) * 0.3
+
+    def _make_cfg(cp_axis_name):
+      return types.SimpleNamespace(
+          emb_dim=emb_dim,
+          gdn_num_value_heads=heads,
+          gdn_key_head_dim=dk,
+          gdn_value_head_dim=dv,
+          gdn_conv_kernel_dim=4,
+          gdn_chunk_size=chunk_size,
+          gdn_state_dtype="float32",
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          shard_mode=ShardMode.AUTO,
+          debug_sharding=False,
+          cast_params_to_compute_dtype=False,
+          matmul_precision="default",
+          normalization_layer_epsilon=1e-6,
+          olmo_init_method="default",
+          olmo_norm_scale_init="ones",
+          kda_fused_input_proj=True,
+          kda_fused_proj_reduce_scatter=False,
+          kda_conv_in_compute_dtype=False,
+          kda_allow_neg_eigval=True,
+          kda_flat_head_layout=True,
+          use_tokamax_kda=False,
+          kda_chunked_impl="subblock",
+          kda_pallas_fused=True,
+          kda_fused_token_major=True,
+          kda_outer_block=16,
+          kda_inverse_precision="highest",
+          kda_fused_state_stride=0,
+          kda_fused_residuals="all",
+          remat_policy="full",
+          kda_fused="remat",
+          context_sharding=cp_axis_name,
+          logical_axis_rules=(("activation_batch", "data"), ("activation_length", cp_axis_name)),
+      )
+
+    devs = jax.devices()
+    mesh_cp1 = Mesh(np.array(devs[:1]).reshape((1, 1)), ("data", "context"))
+    mesh_cp2 = Mesh(np.array(devs[:4]).reshape((2, 2)), ("data", "context"))
+    mesh_cp4 = Mesh(np.array(devs[:4]).reshape((1, 4)), ("data", "context"))
+
+    layer_cp1 = olmoe3.OLMoE3KimiDeltaAttention(_make_cfg("context"), mesh_cp1, rngs=nnx.Rngs(params=42))
+    state_cp1 = nnx.state(layer_cp1)
+
+    def _run_layer(layer, x_in):
+      def _loss(m, x_arg):
+        y = m(x_arg, seg_j, olmo_v8_meta=meta_j)
+        return jnp.sum(y * do_j), y
+
+      (_, out), (g_state, g_x) = nnx.value_and_grad(_loss, argnums=(0, 1), has_aux=True)(layer, x_in)
+      return np.asarray(out), np.asarray(g_x), np.asarray(g_state["q_conv"].value)
+
+    out_cp1, gx_cp1, gconv_cp1 = _run_layer(layer_cp1, x_j)
+
+    # CP=2 (1D head Ulysses: h_loc=1, dv_loc=256) and CP=4 (2D head x value Ulysses: h_loc=1, dv_loc=128, v_splits=2)
+    for name, mesh in (("cp2_1d", mesh_cp2), ("cp4_2d_ulysses", mesh_cp4)):
+      layer_cp = olmoe3.OLMoE3KimiDeltaAttention(_make_cfg("context"), mesh, rngs=nnx.Rngs(params=42))
+      nnx.update(layer_cp, state_cp1)
+      out_cp, gx_cp, gconv_cp = _run_layer(layer_cp, x_j)
+      np.testing.assert_allclose(out_cp, out_cp1, rtol=1e-4, atol=1e-4, err_msg=f"fwd mismatch for {name}")
+      np.testing.assert_allclose(gx_cp, gx_cp1, rtol=1e-4, atol=1e-4, err_msg=f"dx mismatch for {name}")
+      np.testing.assert_allclose(gconv_cp, gconv_cp1, rtol=1e-4, atol=1e-4, err_msg=f"dconv mismatch for {name}")
+
+  def test_kda_branch_plan_loader_npz_and_trained_rows_roundtrip(self):
+    seq_len, chunk_size, pad_tokens = 128, 64, 256
+    doc_np = np.zeros((2, seq_len), dtype=np.int64)
+    sub_np = np.zeros((2, seq_len), dtype=np.int64)
+    doc_np[0, :100] = 0
+    sub_np[0, :30] = 10000
+    sub_np[0, 30:65] = 1
+    sub_np[0, 65:100] = 2
+    doc_np[0, 100:] = -1
+    doc_np[1, :] = 0
+    batch = {
+        "input_ids": np.arange(2 * seq_len, dtype=np.int64).reshape(2, seq_len) % 1000,
+        "labels": np.arange(2 * seq_len, dtype=np.int64).reshape(2, seq_len) % 1000,
+        "example_ids": doc_np,
+        "subsegment_ids": sub_np,
+        "router_token_mask": (doc_np >= 0),
+    }
+    mt = mm.olmo_core_batch_to_maxtext_batch(
+        batch,
+        max_target_length=seq_len,
+        max_crops_per_seq=1,
+        max_pooled_patches_per_seq=2,
+        n_patches_per_crop=4,
+        patch_dim=4,
+        include_v8_masking=True,
+        kda_chunk_size=chunk_size,
+        kda_branch_pad_tokens=pad_tokens,
+        kda_conv_size=4,
+    )
+    for k in mm._KDA_BRANCH_KEYS:  # pylint: disable=protected-access
+      self.assertIn(k, mt)
+    with tempfile.TemporaryDirectory() as tmpdir:
+      npz_path = os.path.join(tmpdir, "batch_00000.npz")
+      mm.save_maxtext_batch_npz(npz_path, mt)
+      loaded = mm.load_maxtext_batch_npz(
+          npz_path,
+          max_crops_per_seq=1,
+          max_pooled_patches_per_seq=2,
+          include_v8_masking=True,
+          kda_chunk_size=chunk_size,
+          kda_branch_pad_tokens=pad_tokens,
+          kda_conv_size=4,
+      )
+      for k in mm._KDA_BRANCH_KEYS:  # pylint: disable=protected-access
+        np.testing.assert_array_equal(loaded[k], mt[k])
+    tr = mm._TrainedRowsHostLoader(iter([mt]), take=[0, -1])  # pylint: disable=protected-access
+    out_tr = next(tr)
+    np.testing.assert_array_equal(out_tr["kda_conv_prev_idx"][1], np.full((seq_len, 3), seq_len, dtype=np.int32))
+    np.testing.assert_array_equal(out_tr["kda_gather_idx"][1], np.full((seq_len + pad_tokens,), seq_len, dtype=np.int32))
+    np.testing.assert_array_equal(out_tr["kda_branch_ops"][1], np.zeros(((seq_len + pad_tokens) // chunk_size,), dtype=np.int32))
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ def chunk_kda(
     *,
     segment_ids: jax.Array | None = None,
     resets: jax.Array | None = None,
+    branch_ops: jax.Array | None = None,
     chunk_size: int = 128,
     state_dtype: Any = jnp.float32,
     layout: Layout = "token_major",
@@ -121,6 +122,10 @@ def chunk_kda(
     q, k, v, log_decay, beta, resets = (pad_t(t) for t in (q, k, v, log_decay, beta, resets))
   t_pad = seq_len + pad
   n = t_pad // c
+  if branch_ops is not None:
+    if branch_ops.shape != (batch, n):
+      raise ValueError(f"Expected branch_ops shape {(batch, n)}, got {branch_ops.shape}.")
+    branch_ops = branch_ops.astype(jnp.int32)
   f32 = jnp.float32
   state_f32 = jnp.dtype(state_dtype) == jnp.dtype(jnp.float32)
   compute_dtype = f32 if state_f32 else jnp.bfloat16
@@ -153,18 +158,33 @@ def chunk_kda(
     g_last = log_decay.reshape(batch, n, c, heads, dk).sum(axis=2).transpose(0, 2, 1, 3)  # [B, H, N, dk]
     decay = jnp.where(any_reset[:, None, :, None], 0.0, jnp.exp(g_last))
     tok = lambda t: t.reshape(batch, t_pad, -1)
-    out = fused.kda_fused_token_major(
-        tok(q),
-        tok(k),
-        tok(v),
-        tok(log_decay),
-        flat(beta_c),
-        seg[..., None],
-        seg[:, :, None, :],
-        flat(decay)[..., None],
-        heads,
-        **common,
-    )
+    if branch_ops is not None:
+      out = fused.kda_fused_token_major_branched(
+          tok(q),
+          tok(k),
+          tok(v),
+          tok(log_decay),
+          flat(beta_c),
+          seg[..., None],
+          seg[:, :, None, :],
+          flat(decay)[..., None],
+          branch_ops,
+          heads,
+          **common,
+      )
+    else:
+      out = fused.kda_fused_token_major(
+          tok(q),
+          tok(k),
+          tok(v),
+          tok(log_decay),
+          flat(beta_c),
+          seg[..., None],
+          seg[:, :, None, :],
+          flat(decay)[..., None],
+          heads,
+          **common,
+      )
     out = out.reshape(batch, t_pad, heads, dv)
   elif layout == "chunk_major":
     to_chunks = lambda t: t.reshape(batch, n, c, heads, -1).transpose(0, 3, 1, 2, 4)  # [B, H, N, C, d]
@@ -172,18 +192,33 @@ def chunk_kda(
     tri_ones = jnp.tril(jnp.ones((c, c), f32))
     g = jnp.einsum("ij,...jd->...id", tri_ones, to_chunks(log_decay).astype(f32), precision=jax.lax.Precision.HIGHEST)
     decay = jnp.where(any_reset[:, None, :, None], 0.0, jnp.exp(g[..., -1, :]))
-    out = fused.kda_fused(
-        flat(to_chunks(q)),
-        flat(to_chunks(k)),
-        flat(to_chunks(v)),
-        flat(g),
-        flat(beta_c),
-        seg[..., None],
-        seg[:, :, None, :],
-        flat(decay)[..., None],
-        heads,
-        **common,
-    )
+    if branch_ops is not None:
+      out = fused.kda_fused_branched(
+          flat(to_chunks(q)),
+          flat(to_chunks(k)),
+          flat(to_chunks(v)),
+          flat(g),
+          flat(beta_c),
+          seg[..., None],
+          seg[:, :, None, :],
+          flat(decay)[..., None],
+          branch_ops,
+          heads,
+          **common,
+      )
+    else:
+      out = fused.kda_fused(
+          flat(to_chunks(q)),
+          flat(to_chunks(k)),
+          flat(to_chunks(v)),
+          flat(g),
+          flat(beta_c),
+          seg[..., None],
+          seg[:, :, None, :],
+          flat(decay)[..., None],
+          heads,
+          **common,
+      )
     out = out.reshape(batch, heads, n, c, dv).transpose(0, 2, 3, 1, 4).reshape(batch, t_pad, heads, dv)
   else:
     raise ValueError(f"Unknown layout {layout!r}; expected 'token_major' or 'chunk_major'.")

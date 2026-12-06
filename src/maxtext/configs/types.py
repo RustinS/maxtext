@@ -4254,10 +4254,19 @@ class VisionTower(BaseModel):
       ),
   )
   olmo_splash_bidir_offset: int = Field(
-      5120,
+      6144,
       description=(
           "Upper-diagonal static CausalMask offset (tokens) in Splash Attention when OLMo 3.5 v8 "
           "bidirectional image spans are active. Must be >= max contiguous image span length."
+      ),
+  )
+  olmo_kda_branch_pad_tokens: int = Field(
+      65536,
+      description=(
+          "Extra chunk-alignment sentinel token budget appended to max_target_length inside KDA layers when "
+          "olmo_v8_multimodal_masking=True so multi-branch prefixes and sibling branches align cleanly on "
+          "gdn_chunk_size boundaries without modifying the packed sequence. Must make (max_target_length + "
+          "olmo_kda_branch_pad_tokens) divisible by gdn_chunk_size."
       ),
   )
   olmo_max_crops_per_seq: int = Field(

@@ -99,6 +99,15 @@ def get_input_data_sharding(config, mesh, rules=None):
             "emo_branch_prefix_end",
         ):
           shardings[v8_key] = data_sharding
+        # Branched KDA plans are consumed inside KDA after Ulysses all-to-all (full sequence per chip),
+        # so replicate them across context parallelism and shard only over batch.
+        kda_2d_sharding = create_sharding(mesh, batch_axes + [None], rules=rules)
+        kda_3d_sharding = create_sharding(mesh, batch_axes + [None, None], rules=rules)
+        shardings["kda_conv_prev_idx"] = kda_3d_sharding
+        shardings["kda_gather_idx"] = kda_2d_sharding
+        shardings["kda_scatter_idx"] = kda_2d_sharding
+        shardings["kda_resets"] = kda_2d_sharding
+        shardings["kda_branch_ops"] = kda_2d_sharding
     return shardings
   return data_sharding
 

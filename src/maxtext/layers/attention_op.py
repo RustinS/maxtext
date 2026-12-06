@@ -2278,7 +2278,7 @@ class AttentionOp(nnx.Module):
         )
       else:
         if has_v8_mask and image_span_ids is not None:
-          bidir_offset = min(int(getattr(self.config, "olmo_splash_bidir_offset", 5120)), max(mask_shape[1] - 2, 0))
+          bidir_offset = min(int(getattr(self.config, "olmo_splash_bidir_offset", 6144)), max(mask_shape[1] - 2, 0))
           mask = mask_module.CausalMask(shape=mask_shape, offset=bidir_offset)
         else:
           mask = mask_module.CausalMask(shape=mask_shape)

@@ -275,6 +275,54 @@ def causal_depthwise_conv(x: jnp.ndarray, weight: jnp.ndarray, segment_ids: None
   return jax.nn.silu(acc)
 
 
+def branched_causal_depthwise_conv(
+    x: jnp.ndarray,
+    weight: jnp.ndarray,
+    conv_prev_idx: jnp.ndarray,
+) -> jnp.ndarray:
+  """Branched causal depthwise 1D convolution with SiLU matching OLMo-core ``v8_branched``.
+
+  Uses precomputed lag indices ``conv_prev_idx`` of shape ``[batch, length, kernel_size - 1]``
+  (values in ``[0, length]``, where ``length`` indexes an appended zero sentinel row). Tap ``k``
+  reads lag ``(kernel_size - 1 - k)``; the current-token tap (``lag = 0``) uses ``x`` directly.
+  Differentiable w.r.t. both ``x`` (summing gradients from sibling branches back into shared
+  prefix tail tokens) and ``weight``.
+  """
+  kernel_size = weight.shape[-1]
+  acc = x * weight[:, kernel_size - 1]
+  if kernel_size > 1:
+    x_pad = jnp.pad(x, ((0, 0), (0, 1), (0, 0)))
+    b_idx = jnp.arange(x.shape[0])[:, None]
+    for tap in range(kernel_size - 1):
+      shifted = x_pad[b_idx, conv_prev_idx[:, :, tap]]
+      acc = acc + shifted * weight[:, tap]
+  return jax.nn.silu(acc)
+
+
+def _extract_kda_branch_plan(olmo_v8_meta: None | dict[str, Any]):
+  """Extract the 5 branched-KDA plan arrays from ``olmo_v8_meta``, or ``None`` if absent."""
+  if olmo_v8_meta is None or olmo_v8_meta.get("kda_gather_idx") is None:
+    return None
+  return (
+      olmo_v8_meta["kda_conv_prev_idx"],
+      olmo_v8_meta["kda_gather_idx"],
+      olmo_v8_meta["kda_scatter_idx"],
+      olmo_v8_meta["kda_resets"],
+      olmo_v8_meta["kda_branch_ops"],
+  )
+
+
+def _pad_and_gather_kda_inputs(q, k, v, log_decay, beta, gather_idx):
+  """Append 1 zero sentinel token at index ``T`` and gather chunk-aligned KDA sequence ``[B, T_kda, ...]``."""
+  b_idx = jnp.arange(q.shape[0])[:, None]
+
+  def _gather(t):
+    t_pad = jnp.pad(t, ((0, 0), (0, 1)) + ((0, 0),) * (t.ndim - 2))
+    return t_pad[b_idx, gather_idx]
+
+  return _gather(q), _gather(k), _gather(v), _gather(log_decay), _gather(beta)
+
+
 class OLMoE3KimiDeltaAttention(nnx.Module):
   """Kimi Delta Attention: gated delta rule with per-channel (vector) decay.
 
@@ -421,9 +469,16 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     # Quantized kernels go through DenseGeneral's own dot_general, so they stay separate.
     self.fused_input_proj = bool(cfg.kda_fused_input_proj) and quant is None
 
-  def __call__(self, x: jnp.ndarray, decoder_segment_ids: None | jnp.ndarray = None) -> jnp.ndarray:
+  def __call__(
+      self,
+      x: jnp.ndarray,
+      decoder_segment_ids: None | jnp.ndarray = None,
+      *,
+      olmo_v8_meta: None | dict[str, Any] = None,
+  ) -> jnp.ndarray:
     batch, seq_len, _ = x.shape
     heads, dk, dv = self.num_heads, self.head_k_dim, self.head_v_dim
+    branch_plan = _extract_kda_branch_plan(olmo_v8_meta)
 
     # An fp32 conv weight otherwise promotes q/k/v (and their kernel residuals) to fp32.
     cast = self.config.kda_conv_in_compute_dtype
@@ -442,20 +497,61 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     cp_size = self.mesh.shape.get(cp_axis, 1) if self.mesh is not None else 1
     if cp_size > 1:
       return self._cp_forward(
-          x, q_in, k_in, v_in, f_in, g_in, b_in, q_conv, k_conv, v_conv, decoder_segment_ids, cp_axis, cp_size
+          x,
+          q_in,
+          k_in,
+          v_in,
+          f_in,
+          g_in,
+          b_in,
+          q_conv,
+          k_conv,
+          v_conv,
+          decoder_segment_ids,
+          cp_axis,
+          cp_size,
+          branch_plan=branch_plan,
       )
-    if self._use_flat_head_layout(seq_len):
+    if branch_plan is None and self._use_flat_head_layout(seq_len):
       return self._flat_head_forward(q_in, k_in, v_in, f_in, g_in, b_in, q_conv, k_conv, v_conv, decoder_segment_ids)
-    q = causal_depthwise_conv(q_in, q_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dk)
-    k = causal_depthwise_conv(k_in, k_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dk)
-    v = causal_depthwise_conv(v_in, v_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dv)
+    if branch_plan is not None:
+      conv_prev_idx, gather_idx, scatter_idx, kda_resets, kda_branch_ops = branch_plan
+      q = branched_causal_depthwise_conv(q_in, q_conv, conv_prev_idx).reshape(batch, seq_len, heads, dk)
+      k = branched_causal_depthwise_conv(k_in, k_conv, conv_prev_idx).reshape(batch, seq_len, heads, dk)
+      v = branched_causal_depthwise_conv(v_in, v_conv, conv_prev_idx).reshape(batch, seq_len, heads, dv)
+    else:
+      q = causal_depthwise_conv(q_in, q_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dk)
+      k = causal_depthwise_conv(k_in, k_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dk)
+      v = causal_depthwise_conv(v_in, v_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dv)
 
     raw_g = self.f_proj_2(f_in).reshape(batch, seq_len, heads, dk)
     # Reference uses allow_neg_eigval (beta in [0, 2)); False clamps to [0, 1].
     beta_scale = 2.0 if self.config.kda_allow_neg_eigval else 1.0
     beta = beta_scale * jax.nn.sigmoid(b_in.astype(jnp.float32))
 
-    if self.config.use_tokamax_kda:
+    if branch_plan is not None:
+      chunk = self.config.gdn_chunk_size
+      if (
+          self.config.use_tokamax_kda
+          or self.config.kda_chunked_impl != "subblock"
+          or not self.config.kda_pallas_fused
+          or chunk <= 0
+          or gather_idx.shape[1] % chunk != 0
+      ):
+        raise ValueError(
+            "OLMo-3.5 v8 branched KDA requires use_tokamax_kda=False, kda_chunked_impl='subblock', "
+            f"kda_pallas_fused=True, and T_kda ({gather_idx.shape[1]}) divisible by gdn_chunk_size ({chunk})."
+        )
+      q = _l2_normalize(q.astype(jnp.float32)) * (dk**-0.5)
+      k = _l2_normalize(k.astype(jnp.float32))
+      dt = self.dt_bias[...].reshape(1, 1, heads, dk)
+      log_decay = -jnp.exp(self.A_log[...]).reshape(1, 1, heads, 1) * jax.nn.softplus(raw_g.astype(jnp.float32) + dt)
+      q_k, k_k, v_k, ld_k, beta_k = _pad_and_gather_kda_inputs(q, k, v, log_decay, beta, gather_idx)
+      out_kda = self._chunk_kda(
+          q_k, k_k, v_k, ld_k, beta_k, kda_resets.astype(bool), out_dtype=x.dtype, branch_ops=kda_branch_ops
+      )
+      out = out_kda[jnp.arange(batch)[:, None], scatter_idx]
+    elif self.config.use_tokamax_kda:
       out = self._tokamax_kda(q, k, v, raw_g, beta, decoder_segment_ids)
     else:
       # Unfused path: L2-norm and query scale explicit (the kernel does them internally).
@@ -522,6 +618,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       decoder_segment_ids: None | jnp.ndarray,
       cp_axis: str,
       cp_size: int,
+      branch_plan=None,
   ) -> jnp.ndarray:
     """Ulysses Context Parallelism for KDA along ``cp_axis`` (1D head or 2D head x value).
 
@@ -616,9 +713,23 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     ]
     if has_segments:
       in_specs.append(PartitionSpec(batch_axes, cp_axis))
+    has_branch_plan = branch_plan is not None
+    chunk = cfg.gdn_chunk_size
+    if has_branch_plan:
+      if not use_pallas_fused or chunk <= 0 or branch_plan[1].shape[1] % chunk != 0:
+        raise ValueError(
+            "OLMo-3.5 v8 branched KDA under CP requires kda_chunked_impl='subblock', kda_pallas_fused=True, "
+            f"and T_kda ({branch_plan[1].shape[1]}) divisible by gdn_chunk_size ({chunk})."
+        )
+      in_specs += [
+          PartitionSpec(batch_axes, None, None),  # kda_conv_prev_idx
+          PartitionSpec(batch_axes, None),  # kda_gather_idx
+          PartitionSpec(batch_axes, None),  # kda_scatter_idx
+          PartitionSpec(batch_axes, None),  # kda_resets
+          PartitionSpec(batch_axes, None),  # kda_branch_ops
+      ]
 
     save = cfg.remat_policy == "custom" and cfg.kda_fused != "remat"
-    chunk = cfg.gdn_chunk_size
     state_dtype_jnp = jnp.float32 if cfg.gdn_state_dtype == "float32" else jnp.bfloat16
     inv_prec = getattr(jax.lax.Precision, cfg.kda_inverse_precision.upper())
 
@@ -629,16 +740,21 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         out_specs=PartitionSpec(batch_axes, cp_axis, None, None),
         check_vma=False,
     )
-    def _run_cp(packed_, beta_, qc_, kc_, vc_, alog_, dtb_, *seg_arg):
+    def _run_cp(packed_, beta_, qc_, kc_, vc_, alog_, dtb_, *extra_args):
       b_loc, t_loc = packed_.shape[0], packed_.shape[1]
       packed_full = jax.lax.all_to_all(packed_, axis_name=cp_axis, split_axis=2, concat_axis=1, tiled=True)
       beta_full = jax.lax.all_to_all(beta_, axis_name=cp_axis, split_axis=2, concat_axis=1, tiled=True)
       t_full = packed_full.shape[1]
-      seg_full = (
-          jax.lax.all_gather(seg_arg[0].astype(jnp.int32), axis_name=cp_axis, axis=1, tiled=True)
-          if has_segments
-          else None
-      )
+      arg_idx = 0
+      if has_segments:
+        seg_full = jax.lax.all_gather(extra_args[arg_idx].astype(jnp.int32), axis_name=cp_axis, axis=1, tiled=True)
+        arg_idx += 1
+      else:
+        seg_full = None
+      if has_branch_plan:
+        conv_prev_, gather_, scatter_, resets_, branch_ops_ = extra_args[arg_idx : arg_idx + 5]
+      else:
+        conv_prev_ = gather_ = scatter_ = resets_ = branch_ops_ = None
 
       if v_splits == 1:
         q_f = packed_full[..., :dk].reshape(b_loc, t_full, h_loc * dk)
@@ -651,59 +767,91 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         rg_f = packed_full[..., 2 * dk : 3 * dk]
         v_f = packed_full[..., 3 * dk :].reshape(b_loc, t_full, h_loc * dv_loc)
 
-      q = causal_depthwise_conv(q_f, qc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
-      k = causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
-      v = causal_depthwise_conv(v_f, vc_.reshape(h_loc * dv_loc, -1), seg_full).reshape(b_loc, t_full, h_loc, dv_loc)
+      if has_branch_plan:
+        q = branched_causal_depthwise_conv(q_f, qc_.reshape(h_loc * dk, -1), conv_prev_).reshape(
+            b_loc, t_full, h_loc, dk
+        )
+        k = branched_causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), conv_prev_).reshape(
+            b_loc, t_full, h_loc, dk
+        )
+        v = branched_causal_depthwise_conv(v_f, vc_.reshape(h_loc * dv_loc, -1), conv_prev_).reshape(
+            b_loc, t_full, h_loc, dv_loc
+        )
+      else:
+        q = causal_depthwise_conv(q_f, qc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
+        k = causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
+        v = causal_depthwise_conv(v_f, vc_.reshape(h_loc * dv_loc, -1), seg_full).reshape(b_loc, t_full, h_loc, dv_loc)
 
       q = _l2_normalize(q.astype(jnp.float32)) * (dk**-0.5)
       k = _l2_normalize(k.astype(jnp.float32))
       log_decay = -jnp.exp(alog_).reshape(1, 1, h_loc, 1) * jax.nn.softplus(
           rg_f.astype(jnp.float32) + dtb_.reshape(1, 1, h_loc, dk)
       )
-      if seg_full is None:
-        resets = jnp.zeros((b_loc, t_full), dtype=bool)
+      if has_branch_plan:
+        q_k, k_k, v_k, ld_k, beta_k = _pad_and_gather_kda_inputs(q, k, v, log_decay, beta_full, gather_)
+        out_kda = kda.chunk_kda(
+            q_k,
+            k_k,
+            v_k,
+            ld_k,
+            beta_k,
+            resets=resets_.astype(bool),
+            branch_ops=branch_ops_,
+            chunk_size=chunk,
+            state_dtype=state_dtype_jnp,
+            layout="token_major" if cfg.kda_fused_token_major else "chunk_major",
+            outer_block=cfg.kda_outer_block or None,
+            inverse_precision=inv_prec,
+            output_dtype=x.dtype,
+            save_residuals=cfg.kda_fused_residuals if save else False,
+            state_stride=cfg.kda_fused_state_stride,
+        )
+        out_full = out_kda[jnp.arange(b_loc)[:, None], scatter_]
       else:
-        prev_ids = jnp.pad(seg_full, ((0, 0), (1, 0)), constant_values=-1)[:, :t_full]
-        resets = seg_full != prev_ids
-
-      if chunk > 0 and t_full % chunk == 0:
-        if use_pallas_fused:
-          out_full = kda.chunk_kda(
-              q,
-              k,
-              v,
-              log_decay,
-              beta_full,
-              resets=resets,
-              chunk_size=chunk,
-              state_dtype=state_dtype_jnp,
-              layout="token_major" if cfg.kda_fused_token_major else "chunk_major",
-              outer_block=cfg.kda_outer_block or None,
-              inverse_precision=inv_prec,
-              output_dtype=x.dtype,
-              save_residuals=cfg.kda_fused_residuals if save else False,
-              state_stride=cfg.kda_fused_state_stride,
-          )
-        elif cfg.kda_chunked_impl == "subblock":
-          out_full = _delta_rule_chunked_subblock(
-              q,
-              k,
-              v,
-              log_decay,
-              beta_full,
-              resets,
-              chunk,
-              cfg.gdn_state_dtype,
-              sub_block=cfg.kda_sub_block,
-              intra_vjp=cfg.kda_intra_custom_vjp,
-              inverse_precision=inv_prec,
-          )
+        if seg_full is None:
+          resets = jnp.zeros((b_loc, t_full), dtype=bool)
         else:
-          out_full = _delta_rule_chunked(
-              q, k, v.astype(jnp.float32), log_decay, beta_full, resets, chunk, cfg.gdn_state_dtype
-          )
-      else:
-        out_full = _delta_rule_scan(q, k, v.astype(jnp.float32), jnp.exp(log_decay), beta_full, resets)
+          prev_ids = jnp.pad(seg_full, ((0, 0), (1, 0)), constant_values=-1)[:, :t_full]
+          resets = seg_full != prev_ids
+
+        if chunk > 0 and t_full % chunk == 0:
+          if use_pallas_fused:
+            out_full = kda.chunk_kda(
+                q,
+                k,
+                v,
+                log_decay,
+                beta_full,
+                resets=resets,
+                chunk_size=chunk,
+                state_dtype=state_dtype_jnp,
+                layout="token_major" if cfg.kda_fused_token_major else "chunk_major",
+                outer_block=cfg.kda_outer_block or None,
+                inverse_precision=inv_prec,
+                output_dtype=x.dtype,
+                save_residuals=cfg.kda_fused_residuals if save else False,
+                state_stride=cfg.kda_fused_state_stride,
+            )
+          elif cfg.kda_chunked_impl == "subblock":
+            out_full = _delta_rule_chunked_subblock(
+                q,
+                k,
+                v,
+                log_decay,
+                beta_full,
+                resets,
+                chunk,
+                cfg.gdn_state_dtype,
+                sub_block=cfg.kda_sub_block,
+                intra_vjp=cfg.kda_intra_custom_vjp,
+                inverse_precision=inv_prec,
+            )
+          else:
+            out_full = _delta_rule_chunked(
+                q, k, v.astype(jnp.float32), log_decay, beta_full, resets, chunk, cfg.gdn_state_dtype
+            )
+        else:
+          out_full = _delta_rule_scan(q, k, v.astype(jnp.float32), jnp.exp(log_decay), beta_full, resets)
 
       out_loc = jax.lax.all_to_all(out_full.astype(x.dtype), axis_name=cp_axis, split_axis=1, concat_axis=2, tiled=True)
       return out_loc.reshape(b_loc, t_loc, heads, dv) if v_splits > 1 else out_loc
@@ -711,6 +859,8 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     call_args = [packed_in, beta_cp, q_conv_h, k_conv_h, v_conv_h, a_log_h, dt_bias_h]
     if has_segments:
       call_args.append(decoder_segment_ids.astype(jnp.int32))
+    if has_branch_plan:
+      call_args.extend(branch_plan)
     out = _run_cp(*call_args)
 
     gate = jax.nn.sigmoid(self.g_proj_2(g_in).reshape(batch, seq_len, heads, dv))
@@ -860,7 +1010,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
 
     return intra(q_c, k_c, g)
 
-  def _chunk_kda(self, q, k, v, log_decay, beta, resets, out_dtype):
+  def _chunk_kda(self, q, k, v, log_decay, beta, resets, out_dtype, branch_ops=None):
     """`kda.chunk_kda` (fused Pallas fwd/bwd) on `[B, T, H, d]` inputs, split over the batch axes only.
 
     With `kda_fused` = device/offload the kernel output and its VJP residuals are named "kda_fused" for the
@@ -882,6 +1032,14 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         save_residuals=cfg.kda_fused_residuals if save else False,
         state_stride=cfg.kda_fused_state_stride,
     )
+
+    if branch_ops is not None:
+
+      @functools.partial(jax.shard_map, mesh=self.mesh, in_specs=(spec,) * 7, out_specs=spec, check_vma=False)
+      def run_branched(q_, k_, v_, ld_, beta_, resets_, branch_ops_):
+        return run_kda(q_, k_, v_, ld_, beta_, resets=resets_, branch_ops=branch_ops_)
+
+      return run_branched(q, k, v, log_decay, beta, resets, branch_ops)
 
     @functools.partial(jax.shard_map, mesh=self.mesh, in_specs=(spec,) * 6, out_specs=spec, check_vma=False)
     def run(q_, k_, v_, ld_, beta_, resets_):
@@ -2298,7 +2456,7 @@ class OLMoE3DecoderLayer(nnx.Module):
           olmo_v8_meta=olmo_v8_meta,
       )
     else:
-      mixer_out = self.mixer(normed, mixer_segment_ids)
+      mixer_out = self.mixer(normed, mixer_segment_ids, olmo_v8_meta=olmo_v8_meta)
 
     attn_branch = self.attn_out_norm(mixer_out)
     hidden = inputs + (attn_branch if self.residual_multiplier == 1.0 else self.residual_multiplier * attn_branch)

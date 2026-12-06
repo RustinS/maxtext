@@ -185,18 +185,27 @@ def _unpack_x_kk(packed, row, col):
   return x, kk
 
 
-def _fwd_kernel(*refs, precision, save_wy, state_stride, state_f32, cumsum, outer, mode="full"):
+def _fwd_kernel(
+    *refs, precision, save_wy, state_stride, state_f32, cumsum, outer, mode="full", has_branch_ops=False, heads=1
+):
   """Forward per chunk.
 
   Outputs: the chunk output, then with `state_stride` the incoming state of every `state_stride`-th chunk, then
   with `save_wy` (the VJP's forward) delta, X and kk (packed) and the scores for the bwd. With `cumsum` the g
   input is the per-step log-decay and the kernel takes its in-chunk cumulative sum. With `outer` the intra-chunk
-  matrices use two block levels (`intra.intra_fwd_rows_two_level`).
+  matrices use two block levels (`intra.intra_fwd_rows_two_level`). With `has_branch_ops`, a scalar-prefetched
+  `[B, N]` int32 bitmask (`bit 0 = load_saved`, `bit 1 = save_after`) checkpoints/restores chunk state for exact
+  branched KDA.
 
   `mode` splits the kernel in two: 'wy' computes only the chunk matrices and writes X|kk and the scores (its
   only outputs); 'from_wy' takes them as two more inputs instead of computing them, and with `save_wy` writes
   only delta. Run back to back they compute exactly what 'full' does.
   """
+  if has_branch_ops:
+    branch_ops_ref = refs[0]
+    refs = refs[1:]
+  else:
+    branch_ops_ref = None
   n_in = 8 + (2 if mode == "from_wy" else 0)
   if mode == "wy":
     n_out = 2
@@ -215,6 +224,7 @@ def _fwd_kernel(*refs, precision, save_wy, state_stride, state_f32, cumsum, oute
 
   f32, bf16 = jnp.float32, jnp.bfloat16
   rin_s = extra.pop(0) if outer else None
+  s_saved_ref = extra.pop(0) if has_branch_ops else None
   c = g_ref.shape[0]
   row = jax.lax.broadcasted_iota(jnp.int32, (c, 1), 0)
   col = jax.lax.broadcasted_iota(jnp.int32, (1, c), 1)
@@ -238,6 +248,15 @@ def _fwd_kernel(*refs, precision, save_wy, state_stride, state_f32, cumsum, oute
   @pl.when(pl.program_id(1) == 0)
   def _():
     s_ref[...] = jnp.zeros_like(s_ref)
+    if s_saved_ref is not None:
+      s_saved_ref[...] = jnp.zeros_like(s_saved_ref)
+
+  if branch_ops_ref is not None and s_saved_ref is not None:
+    branch_op = branch_ops_ref[pl.program_id(0) // heads, pl.program_id(1)]
+
+    @pl.when((branch_op % 2) != 0)
+    def _():
+      s_ref[...] = s_saved_ref[...]
 
   o = _chunk_operands(q_ref, k_ref, v_ref, g_ref, beta_ref, segc_ref)
   x_bf = x.astype(bf16)
@@ -267,19 +286,41 @@ def _fwd_kernel(*refs, precision, save_wy, state_stride, state_f32, cumsum, oute
   # The bf16 state rounds S between chunks; the f32 state keeps it (its matmuls round their operands, as
   # default-precision f32 matmuls do on TPU).
   s_ref[...] = new if state_f32 else new.astype(bf16).astype(f32)
+  if branch_ops_ref is not None and s_saved_ref is not None:
+    branch_op = branch_ops_ref[pl.program_id(0) // heads, pl.program_id(1)]
+
+    @pl.when(branch_op >= 2)
+    def _():
+      s_saved_ref[...] = s_ref[...]
 
 
-def _states_kernel(*refs, state_f32, cumsum):
+def _states_kernel(*refs, state_f32, cumsum, has_branch_ops=False, heads=1):
   """Chunk states S_c from the saved deltas: the forward's recurrence alone, with the same arithmetic."""
+  if has_branch_ops:
+    branch_ops_ref = refs[0]
+    refs = refs[1:]
+  else:
+    branch_ops_ref = None
   k_ref, g_ref, segc_ref, dl_ref, de_ref, st_ref = (_view(r) for r in refs[:6])
   s_ref = refs[6]
+  extra = list(refs[7:])
+  g_s = extra.pop(0) if cumsum else None
+  s_saved_ref = extra.pop(0) if has_branch_ops else None
 
   @pl.when(pl.program_id(1) == 0)
   def _():
     s_ref[...] = jnp.zeros_like(s_ref)
+    if s_saved_ref is not None:
+      s_saved_ref[...] = jnp.zeros_like(s_saved_ref)
+
+  if branch_ops_ref is not None and s_saved_ref is not None:
+    branch_op = branch_ops_ref[pl.program_id(0) // heads, pl.program_id(1)]
+
+    @pl.when((branch_op % 2) != 0)
+    def _():
+      s_ref[...] = s_saved_ref[...]
 
   if cumsum:
-    g_s = refs[7]
     g_s[...] = _tril_cumsum(g_ref[...])
     g_ref = g_s
 
@@ -289,6 +330,12 @@ def _states_kernel(*refs, state_f32, cumsum):
   st_ref[...] = s if state_f32 else s.astype(bf16)
   new = s * dl_ref[...] + _tn(kc, de_ref[...])
   s_ref[...] = new if state_f32 else new.astype(bf16).astype(f32)
+  if branch_ops_ref is not None and s_saved_ref is not None:
+    branch_op = branch_ops_ref[pl.program_id(0) // heads, pl.program_id(1)]
+
+    @pl.when(branch_op >= 2)
+    def _():
+      s_saved_ref[...] = s_ref[...]
 
 
 def _rebuilt_state(st_ref, kp_ref, gp_ref, segp_ref, dlp_ref, dep_ref, st_s, gp_s, state_f32):
@@ -312,12 +359,17 @@ def _rebuilt_state(st_ref, kp_ref, gp_ref, segp_ref, dlp_ref, dep_ref, st_s, gp_
     st_s[...] = new if state_f32 else new.astype(bf16).astype(f32)
 
 
-def _bwd_kernel(*refs, precision, cumsum, outer, state_stride, state_f32):
+def _bwd_kernel(*refs, precision, cumsum, outer, state_stride, state_f32, has_branch_ops=False, heads=1):
   """Backward per chunk, last chunk first; with `cumsum` g is the per-step log-decay and so is its gradient.
 
   With `state_stride` 2 the states input holds only even chunks' states and five more inputs carry the previous
   chunk's k, g, segment column, decay and delta, from which `_rebuilt_state` makes an odd chunk's state.
   """
+  if has_branch_ops:
+    branch_ops_ref = refs[0]
+    refs = refs[1:]
+  else:
+    branch_ops_ref = None
   n_in = 13 + (5 if state_stride == 2 else 0)
   ins, outs, scratch = refs[:n_in], refs[n_in : n_in + 6], refs[n_in + 6 :]
   q_ref, k_ref, v_ref, g_ref, beta_ref, segc_ref, segr_ref, dl_ref, st_ref, de_ref, xk_ref, sc_ref, do_ref = (
@@ -326,10 +378,6 @@ def _bwd_kernel(*refs, precision, cumsum, outer, state_stride, state_f32):
   dq_ref, dk_ref, dv_ref, dg_ref, dbeta_ref, ddl_ref = (_view(r) for r in outs)
   r_ref, ds_s, dkk_s, rexp_s, col_s, dq_s, row_s, piv_s = scratch[:8]
   extra = list(scratch[8:])
-
-  @pl.when(pl.program_id(1) == 0)
-  def _():
-    r_ref[...] = jnp.zeros_like(r_ref)
 
   if cumsum:
     g_s = extra.pop(0)
@@ -342,6 +390,13 @@ def _bwd_kernel(*refs, precision, cumsum, outer, state_stride, state_f32):
     kp_ref, gp_ref, segp_ref, dlp_ref, dep_ref = (_view(r) for r in ins[13:18])
     _rebuilt_state(st_ref, kp_ref, gp_ref, segp_ref, dlp_ref, dep_ref, st_s, gp_s, state_f32)
     st_ref = st_s
+  r_saved_ref = extra.pop(0) if has_branch_ops else None
+
+  @pl.when(pl.program_id(1) == 0)
+  def _():
+    r_ref[...] = jnp.zeros_like(r_ref)
+    if r_saved_ref is not None:
+      r_saved_ref[...] = jnp.zeros_like(r_saved_ref)
 
   f32, bf16 = jnp.float32, jnp.bfloat16
   c = g_ref.shape[0]
@@ -357,7 +412,16 @@ def _bwd_kernel(*refs, precision, cumsum, outer, state_stride, state_f32):
   dsc = _nt(d_out, delta)
   g_states = _tn(o["qg"], d_out)
   g_delta = _tn(scores_bf, d_out)
-  # Recurrence, carrying r = dL/dS_{c+1} backwards.
+  # Recurrence, carrying r = dL/dS_{c+1} backwards (and summing sibling-branch state cotangents via r_saved_ref).
+  if branch_ops_ref is not None and r_saved_ref is not None:
+    c_idx = pl.num_programs(1) - 1 - pl.program_id(1)
+    branch_op = branch_ops_ref[pl.program_id(0) // heads, c_idx]
+
+    @pl.when(branch_op >= 2)
+    def _():
+      r_ref[...] = r_ref[...] + r_saved_ref[...]
+      r_saved_ref[...] = jnp.zeros_like(r_saved_ref)
+
   r = r_ref[...]
   r_bf = r.astype(bf16)
   dd = g_delta + jnp.dot(o["kc"], r_bf, preferred_element_type=f32)
@@ -366,7 +430,18 @@ def _bwd_kernel(*refs, precision, cumsum, outer, state_stride, state_f32):
   dw_bf = (-_nt(dd_bf, states)).astype(bf16)
   dkc = _nt(delta, r_bf)
   ddl_ref[...] = jnp.sum(states_f * r, axis=-1, keepdims=True)
-  r_ref[...] = g_states + r * dl_ref[...] - _tn(w_bf, dd_bf)
+  r_in = g_states + r * dl_ref[...] - _tn(w_bf, dd_bf)
+  if branch_ops_ref is not None and r_saved_ref is not None:
+    c_idx = pl.num_programs(1) - 1 - pl.program_id(1)
+    branch_op = branch_ops_ref[pl.program_id(0) // heads, c_idx]
+    r_ref[...] = r_in
+
+    @pl.when((branch_op % 2) != 0)
+    def _():
+      r_saved_ref[...] = r_saved_ref[...] + r_in
+      r_ref[...] = jnp.zeros_like(r_ref)
+  else:
+    r_ref[...] = r_in
   # u = X vb, w = X kb.
   dx = _nt(dd_bf, o["vb"]) + _nt(dw_bf, o["kb"])
   dvb = _tn(x_bf, dd_bf)
@@ -410,15 +485,15 @@ def _chunk_of(n, reverse, chunk_map=None):
 
 def _specs(n, heads, reverse, chunk_map=None):
   ch = _chunk_of(n, reverse, chunk_map)
-  per = lambda *s: pl.BlockSpec((1, 1) + s, lambda i, j: (i, ch(j), 0, 0))
-  seg = lambda *s: pl.BlockSpec((1, 1) + s, lambda i, j: (i // heads, ch(j), 0, 0))
+  per = lambda *s: pl.BlockSpec((1, 1) + s, lambda i, j, *_: (i, ch(j), 0, 0))
+  seg = lambda *s: pl.BlockSpec((1, 1) + s, lambda i, j, *_: (i // heads, ch(j), 0, 0))
   return per, seg
 
 
 def _tok_spec(n, c, heads, reverse, chunk_map=None):
   """Chunk (b, n, head h) of a token-major `[B, T, H * d]` array as a `[1, C, d]` block, for grid step (b * H + h, n)."""
   ch = _chunk_of(n, reverse, chunk_map)
-  return lambda d: pl.BlockSpec((1, c, d), lambda i, j: (i // heads, ch(j), i % heads))
+  return lambda d: pl.BlockSpec((1, c, d), lambda i, j, *_: (i // heads, ch(j), i % heads))
 
 
 def _states_rows(n, state_stride):
@@ -439,7 +514,7 @@ def _dims(q, v, beta, heads, token_major):
 
 def _fwd_call(
     q, k, v, g, beta, seg_col, seg_row, dl, heads, precision, interpret, save=False, state_f32=False, token_major=False,
-    outer=None, out_dtype=jnp.float32, state_stride=None, mode="full", wy=None,
+    outer=None, out_dtype=jnp.float32, state_stride=None, mode="full", wy=None, branch_ops=None,
 ):  # fmt: skip
   """The forward kernel. Returns [out] + [states] (if `state_stride`) + [delta, X|kk, scores] (if `save`).
 
@@ -448,6 +523,9 @@ def _fwd_call(
   """
   if state_stride is None:
     state_stride = 1 if save else 0
+  use_branch = branch_ops is not None and mode != "wy"
+  if use_branch and state_stride == 2:
+    raise ValueError("Branched KDA requires state_stride in (0, 1), got state_stride=2.")
   bh, n, c, dk, dv = _dims(q, v, beta, heads, token_major)
   per, seg = _specs(n, heads, reverse=False)
   tok = _tok_spec(n, c, heads, reverse=False) if token_major else (lambda d: per(c, d))
@@ -475,46 +553,93 @@ def _fwd_call(
     if mode == "full":
       out_specs += [per(c, c), per(c, c)]
       out_shape += [jax.ShapeDtypeStruct((bh, n, c, c), dt) for dt in (jnp.float32, jnp.bfloat16)]
-  return pl.pallas_call(
-      functools.partial(
-          _fwd_kernel,
-          precision=precision,
-          save_wy=save,
-          state_stride=state_stride,
-          state_f32=state_f32,
-          cumsum=token_major,
-          outer=outer,
-          mode=mode,
-      ),
-      grid=(bh, n),
-      in_specs=in_specs,
-      out_specs=out_specs,
-      out_shape=out_shape,
-      scratch_shapes=[
+  scratch_shapes = (
+      [
           pltpu.VMEM((dk, dv), jnp.float32),
           pltpu.VMEM((c, c), jnp.float32),
           pltpu.VMEM((c, c), jnp.float32),
           pltpu.VMEM((c, dk), jnp.float32),
       ]
-      + [pltpu.VMEM((c, dk), jnp.float32) for _ in range(bool(token_major) + bool(outer))],
+      + [pltpu.VMEM((c, dk), jnp.float32) for _ in range(bool(token_major) + bool(outer))]
+      + ([pltpu.VMEM((dk, dv), jnp.float32)] if use_branch else [])
+  )
+  kernel = functools.partial(
+      _fwd_kernel,
+      precision=precision,
+      save_wy=save,
+      state_stride=state_stride,
+      state_f32=state_f32,
+      cumsum=token_major,
+      outer=outer,
+      mode=mode,
+      has_branch_ops=use_branch,
+      heads=heads,
+  )
+  if use_branch:
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(bh, n),
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=scratch_shapes,
+        ),
+        out_shape=out_shape,
+        compiler_params=_PARAMS,
+        interpret=interpret,
+    )(branch_ops.astype(jnp.int32), *args)
+  return pl.pallas_call(
+      kernel,
+      grid=(bh, n),
+      in_specs=in_specs,
+      out_specs=out_specs,
+      out_shape=out_shape,
+      scratch_shapes=scratch_shapes,
       compiler_params=_PARAMS if mode != "wy" else _PARALLEL,
       interpret=interpret,
   )(*args)
 
 
-def _states_call(k, g, seg_col, dl, delta, heads, interpret, state_f32=False, token_major=False):
+def _states_call(k, g, seg_col, dl, delta, heads, interpret, state_f32=False, token_major=False, branch_ops=None):
   """Chunk states `[BH, N, dk, dv]` from the deltas the forward saved, with the forward's recurrence arithmetic."""
   bh, n, c, dv = delta.shape
   dk = dl.shape[2]
   per, seg = _specs(n, heads, reverse=False)
   tok = _tok_spec(n, c, heads, reverse=False) if token_major else (lambda d: per(c, d))
+  use_branch = branch_ops is not None
+  in_specs = [tok(dk), tok(dk), seg(c, 1), per(dk, 1), per(c, dv)]
+  out_specs = per(dk, dv)
+  out_shape = jax.ShapeDtypeStruct((bh, n, dk, dv), jnp.float32 if state_f32 else jnp.bfloat16)
+  scratch_shapes = (
+      [pltpu.VMEM((dk, dv), jnp.float32)]
+      + [pltpu.VMEM((c, dk), jnp.float32)] * bool(token_major)
+      + ([pltpu.VMEM((dk, dv), jnp.float32)] if use_branch else [])
+  )
+  kernel = functools.partial(
+      _states_kernel, state_f32=state_f32, cumsum=token_major, has_branch_ops=use_branch, heads=heads
+  )
+  if use_branch:
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(bh, n),
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=scratch_shapes,
+        ),
+        out_shape=out_shape,
+        compiler_params=_PARAMS,
+        interpret=interpret,
+    )(branch_ops.astype(jnp.int32), k, g, seg_col, dl, delta)
   return pl.pallas_call(
-      functools.partial(_states_kernel, state_f32=state_f32, cumsum=token_major),
+      kernel,
       grid=(bh, n),
-      in_specs=[tok(dk), tok(dk), seg(c, 1), per(dk, 1), per(c, dv)],
-      out_specs=per(dk, dv),
-      out_shape=jax.ShapeDtypeStruct((bh, n, dk, dv), jnp.float32 if state_f32 else jnp.bfloat16),
-      scratch_shapes=[pltpu.VMEM((dk, dv), jnp.float32)] + [pltpu.VMEM((c, dk), jnp.float32)] * bool(token_major),
+      in_specs=in_specs,
+      out_specs=out_specs,
+      out_shape=out_shape,
+      scratch_shapes=scratch_shapes,
       compiler_params=_PARAMS,
       interpret=interpret,
   )(k, g, seg_col, dl, delta)
@@ -522,7 +647,7 @@ def _states_call(k, g, seg_col, dl, delta, heads, interpret, state_f32=False, to
 
 def _bwd_call(
     q, k, v, g, beta, seg_col, seg_row, dl, states, delta, x_kk, scores, d_out, heads, precision, interpret,
-    token_major=False, outer=None, state_stride=1, state_f32=True,
+    token_major=False, outer=None, state_stride=1, state_f32=True, branch_ops=None,
 ):  # fmt: skip
   """The backward kernel; `states` holds every chunk's state (`state_stride` 1) or every other one's (2)."""
   bh, n, c, dk, dv = _dims(q, v, beta, heads, token_major)
@@ -531,7 +656,10 @@ def _bwd_call(
   shp = lambda t: jax.ShapeDtypeStruct(t.shape, t.dtype)
   st_per, _ = _specs(n, heads, reverse=True, chunk_map=lambda ci: ci // state_stride)
   extra_specs, extra_args, extra_scratch = [], [], []
+  use_branch = branch_ops is not None
   if state_stride == 2:
+    if use_branch:
+      raise ValueError("Branched KDA requires state_stride in (0, 1), got state_stride=2.")
     # Chunk 2 * (c // 2): the previous chunk for odd c, and for even c the chunk the previous grid step already
     # fetched (an unchanged block index is not copied again).
     pick = lambda ci: 2 * (ci // 2)
@@ -542,44 +670,71 @@ def _bwd_call(
     extra_scratch = [pltpu.VMEM((dk, dv), jnp.float32)] + [pltpu.VMEM((c, dk), jnp.float32)] * bool(token_major)
   elif state_stride != 1:
     raise ValueError(f"state_stride must be 1 or 2 in the bwd kernel, got {state_stride}")
-  return pl.pallas_call(
-      functools.partial(
-          _bwd_kernel,
-          precision=precision,
-          cumsum=token_major,
-          outer=outer,
-          state_stride=state_stride,
-          state_f32=state_f32,
-      ),  # fmt: skip
-      grid=(bh, n),
-      in_specs=[
-          tok(dk),
-          tok(dk),
-          tok(dv),
-          tok(dk),
-          per(c, 1),
-          seg(c, 1),
-          seg(1, c),
-          per(dk, 1),
-          st_per(dk, dv),
-          per(c, dv),
-          per(c, c),
-          per(c, c),
-          tok(dv),
-      ]
-      + extra_specs,
-      out_specs=[tok(dk), tok(dk), tok(dv), tok(dk), per(c, 1), per(dk, 1)],
-      out_shape=[shp(q), shp(k), shp(v), shp(g), shp(beta), shp(dl)],
-      # r, ds, dkk, rexp, col, dq, row, piv (and the cumulative decay)
-      scratch_shapes=[pltpu.VMEM((dk, dv), jnp.float32), pltpu.VMEM((c, c), jnp.float32), pltpu.VMEM((c, c), jnp.float32)]
+  if use_branch:
+    extra_scratch = extra_scratch + [pltpu.VMEM((dk, dv), jnp.float32)]
+  in_specs = [
+      tok(dk),
+      tok(dk),
+      tok(dv),
+      tok(dk),
+      per(c, 1),
+      seg(c, 1),
+      seg(1, c),
+      per(dk, 1),
+      st_per(dk, dv),
+      per(c, dv),
+      per(c, c),
+      per(c, c),
+      tok(dv),
+  ] + extra_specs
+  out_specs = [tok(dk), tok(dk), tok(dv), tok(dk), per(c, 1), per(dk, 1)]
+  out_shape = [shp(q), shp(k), shp(v), shp(g), shp(beta), shp(dl)]
+  scratch_shapes = (
+      [pltpu.VMEM((dk, dv), jnp.float32), pltpu.VMEM((c, c), jnp.float32), pltpu.VMEM((c, c), jnp.float32)]
       + [pltpu.VMEM((c, dk), jnp.float32) for _ in range(5 + bool(token_major) + bool(outer))]
-      + extra_scratch,
+      + extra_scratch
+  )
+  kernel = functools.partial(
+      _bwd_kernel,
+      precision=precision,
+      cumsum=token_major,
+      outer=outer,
+      state_stride=state_stride,
+      state_f32=state_f32,
+      has_branch_ops=use_branch,
+      heads=heads,
+  )
+  call_args = (q, k, v, g, beta, seg_col, seg_row, dl, states, delta, x_kk, scores, d_out, *extra_args)
+  if use_branch:
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(bh, n),
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=scratch_shapes,
+        ),
+        out_shape=out_shape,
+        compiler_params=_PARAMS,
+        interpret=interpret,
+    )(branch_ops.astype(jnp.int32), *call_args)
+  return pl.pallas_call(
+      kernel,
+      grid=(bh, n),
+      in_specs=in_specs,
+      out_specs=out_specs,
+      out_shape=out_shape,
+      scratch_shapes=scratch_shapes,
       compiler_params=_PARAMS,
       interpret=interpret,
-  )(q, k, v, g, beta, seg_col, seg_row, dl, states, delta, x_kk, scores, d_out, *extra_args)
+  )(*call_args)
 
 
-def _vjp_fwd(args, heads, precision, interpret, state_f32, outer, out_dtype, residual_name, state_stride, token_major):
+def _vjp_fwd(
+    args, heads, precision, interpret, state_f32, outer, out_dtype, residual_name, state_stride, token_major,
+    branch_ops=None,
+):  # fmt: skip
   """The VJP forward shared by both layouts: run the kernel saving the residuals, and name them for remat.
 
   A `residual_name` ending in ':wy' names only X|kk and the scores, computed by a separate first kernel
@@ -612,10 +767,11 @@ def _vjp_fwd(args, heads, precision, interpret, state_f32, outer, out_dtype, res
         q, k, v, g, beta, seg_col, seg_row, dl, heads, precision, interpret,
         save=True, out_dtype=out_dtype, state_stride=state_stride,
         mode="from_wy", wy=(x_kk, scores), state_f32=state_f32, token_major=token_major, outer=outer,
+        branch_ops=branch_ops,
     )  # fmt: skip
     out, rest = outs[0], list(outs[1:])
     states = rest.pop(0) if state_stride else None
-    return out, (*args, states, rest[0], x_kk, scores)
+    return out, (*args, branch_ops, states, rest[0], x_kk, scores)
   outs = _fwd_call(
       q,
       k,
@@ -634,6 +790,7 @@ def _vjp_fwd(args, heads, precision, interpret, state_f32, outer, out_dtype, res
       state_f32=state_f32,
       token_major=token_major,
       outer=outer,
+      branch_ops=branch_ops,
   )
   out, rest = outs[0], list(outs[1:])
   states = rest.pop(0) if state_stride else None
@@ -642,20 +799,25 @@ def _vjp_fwd(args, heads, precision, interpret, state_f32, outer, out_dtype, res
     out, delta, x_kk, scores = (checkpoint_name(t, residual_name) for t in (out, delta, x_kk, scores))
     if states is not None:
       states = checkpoint_name(states, residual_name)
-  return out, (*args, states, delta, x_kk, scores)
+  return out, (*args, branch_ops, states, delta, x_kk, scores)
 
 
 def _vjp_bwd(heads, precision, interpret, state_f32, outer, state_stride, token_major, res, d_out):
-  q, k, v, g, beta, seg_col, seg_row, dl, states, delta, x_kk, scores = res
+  q, k, v, g, beta, seg_col, seg_row, dl, branch_ops, states, delta, x_kk, scores = res
   if not state_stride:
-    states = _states_call(k, g, seg_col, dl, delta, heads, interpret, state_f32=state_f32, token_major=token_major)
+    states = _states_call(
+        k, g, seg_col, dl, delta, heads, interpret, state_f32=state_f32, token_major=token_major, branch_ops=branch_ops
+    )
     state_stride = 1
   dq, dk, dv, dg, dbeta, ddl = _bwd_call(
       q, k, v, g, beta, seg_col, seg_row, dl, states, delta, x_kk, scores, d_out, heads, precision, interpret,
-      token_major=token_major, outer=outer, state_stride=state_stride, state_f32=state_f32,
+      token_major=token_major, outer=outer, state_stride=state_stride, state_f32=state_f32, branch_ops=branch_ops,
   )  # fmt: skip
   zero_seg = lambda t: jnp.zeros(t.shape, jax.dtypes.float0)
-  return dq, dk, dv, dg, dbeta, zero_seg(seg_col), zero_seg(seg_row), ddl
+  grads = (dq, dk, dv, dg, dbeta, zero_seg(seg_col), zero_seg(seg_row), ddl)
+  if branch_ops is not None:
+    return (*grads, zero_seg(branch_ops))
+  return grads
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15))
@@ -752,3 +914,69 @@ def _kda_fused_tm_bwd(
 
 
 kda_fused_token_major.defvjp(_kda_fused_tm_fwd, _kda_fused_tm_bwd)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(9, 10, 11, 12, 13, 14, 15, 16))
+def kda_fused_branched(
+    q, k, v, g, beta, seg_col, seg_row, dl, branch_ops, heads, precision=jax.lax.Precision.HIGHEST, interpret=False,
+    state_f32=False, outer_block=None, out_dtype=jnp.float32, residual_name=None, state_stride=1,
+):  # fmt: skip
+  """`kda_fused` with per-chunk `branch_ops: int32[B, N]` (bit 0 = load_saved, bit 1 = save_after)."""
+  del residual_name, state_stride
+  return _fwd_call(
+      q, k, v, g, beta, seg_col, seg_row, dl, heads, precision, interpret, state_f32=state_f32, outer=outer_block,
+      out_dtype=out_dtype, branch_ops=branch_ops,
+  )[0]  # fmt: skip
+
+
+def _kda_fused_branched_fwd(
+    q, k, v, g, beta, seg_col, seg_row, dl, branch_ops, heads, precision, interpret, state_f32, outer_block, out_dtype,
+    residual_name, state_stride,
+):  # fmt: skip
+  return _vjp_fwd(
+      (q, k, v, g, beta, seg_col, seg_row, dl), heads, precision, interpret, state_f32, outer_block, out_dtype,
+      residual_name, state_stride, token_major=False, branch_ops=branch_ops,
+  )  # fmt: skip
+
+
+def _kda_fused_branched_bwd(
+    heads, precision, interpret, state_f32, outer_block, out_dtype, residual_name, state_stride, res, d_out
+):
+  del out_dtype, residual_name
+  return _vjp_bwd(heads, precision, interpret, state_f32, outer_block, state_stride, False, res, d_out)
+
+
+kda_fused_branched.defvjp(_kda_fused_branched_fwd, _kda_fused_branched_bwd)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(9, 10, 11, 12, 13, 14, 15, 16))
+def kda_fused_token_major_branched(
+    q, k, v, log_decay, beta, seg_col, seg_row, dl, branch_ops, heads, precision=jax.lax.Precision.HIGHEST,
+    interpret=False, state_f32=False, outer_block=None, out_dtype=jnp.float32, residual_name=None, state_stride=1,
+):  # fmt: skip
+  """`kda_fused_token_major` with per-chunk `branch_ops: int32[B, N]` (bit 0 = load_saved, bit 1 = save_after)."""
+  del residual_name, state_stride
+  return _fwd_call(
+      q, k, v, log_decay, beta, seg_col, seg_row, dl, heads, precision, interpret, state_f32=state_f32,
+      token_major=True, outer=outer_block, out_dtype=out_dtype, branch_ops=branch_ops,
+  )[0]  # fmt: skip
+
+
+def _kda_fused_tm_branched_fwd(
+    q, k, v, log_decay, beta, seg_col, seg_row, dl, branch_ops, heads, precision, interpret, state_f32, outer_block,
+    out_dtype, residual_name, state_stride,
+):  # fmt: skip
+  return _vjp_fwd(
+      (q, k, v, log_decay, beta, seg_col, seg_row, dl), heads, precision, interpret, state_f32, outer_block,
+      out_dtype, residual_name, state_stride, token_major=True, branch_ops=branch_ops,
+  )  # fmt: skip
+
+
+def _kda_fused_tm_branched_bwd(
+    heads, precision, interpret, state_f32, outer_block, out_dtype, residual_name, state_stride, res, d_out
+):
+  del out_dtype, residual_name
+  return _vjp_bwd(heads, precision, interpret, state_f32, outer_block, state_stride, True, res, d_out)
+
+
+kda_fused_token_major_branched.defvjp(_kda_fused_tm_branched_fwd, _kda_fused_tm_branched_bwd)

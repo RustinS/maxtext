@@ -262,6 +262,11 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
         "emo_segment_ids",
         "emo_branch_prefix_end",
         "router_token_mask",
+        "kda_conv_prev_idx",
+        "kda_gather_idx",
+        "kda_scatter_idx",
+        "kda_resets",
+        "kda_branch_ops",
     )
     olmo_v8_meta = {k: data[k] for k in v8_keys if k in data and data[k] is not None} or None
   olmo_v8_kwargs = {"olmo_v8_meta": olmo_v8_meta} if olmo_v8_meta is not None else {}

@@ -182,6 +182,27 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
           "emo_branch_prefix_end",
       ):
         shaped_batch[v8_key] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=_sh(v8_key))
+      seq_len_kda = batch_shape[-1]
+      kda_chunk = max(int(getattr(config, "gdn_chunk_size", 128)), 1)
+      kda_pad = int(getattr(config, "olmo_kda_branch_pad_tokens", 65536))
+      t_kda = seq_len_kda + kda_pad
+      n_kda = t_kda // kda_chunk
+      conv_lags = max(int(getattr(config, "gdn_conv_kernel_dim", 4)) - 1, 1)
+      shaped_batch["kda_conv_prev_idx"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (seq_len_kda, conv_lags), jnp.int32, sharding=_sh("kda_conv_prev_idx")
+      )
+      shaped_batch["kda_gather_idx"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (t_kda,), jnp.int32, sharding=_sh("kda_gather_idx")
+      )
+      shaped_batch["kda_scatter_idx"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (seq_len_kda,), jnp.int32, sharding=_sh("kda_scatter_idx")
+      )
+      shaped_batch["kda_resets"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (t_kda,), jnp.int32, sharding=_sh("kda_resets")
+      )
+      shaped_batch["kda_branch_ops"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (n_kda,), jnp.int32, sharding=_sh("kda_branch_ops")
+      )
   if config.use_multimodal:
     is_olmo_mm = (
         getattr(getattr(config, "vision_encoder_block", None), "value", str(getattr(config, "vision_encoder_block", "")))
