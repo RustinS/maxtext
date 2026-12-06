@@ -509,6 +509,166 @@ def _tensor_to_numpy(arr: Any, dtype: Any) -> np.ndarray:
   return np.asarray(arr, dtype=dtype)
 
 
+_ATTEND_ALL_SUBSEGMENT_ID = 10000
+_V8_MASKING_KEYS = (
+    "image_span_ids",
+    "subsegment_ids",
+    "ssmax_positions",
+    "emo_segment_ids",
+    "emo_branch_prefix_end",
+)
+
+
+def _iter_validated_examples_np(
+    subsegment_ids: np.ndarray,
+    example_ids: np.ndarray,
+    *,
+    attend_all_subsegment_id: int = _ATTEND_ALL_SUBSEGMENT_ID,
+):
+  """NumPy port of ``olmo_core.nn.vision.branching._iter_validated_examples``."""
+  bsz, seq_len = subsegment_ids.shape
+  for b in range(bsz):
+    row_sub = subsegment_ids[b]
+    row_eid = example_ids[b]
+    if seq_len == 0:
+      continue
+    change = np.ones(seq_len, dtype=np.bool_)
+    if seq_len > 1:
+      change[1:] = (row_eid[1:] != row_eid[:-1]) | (row_sub[1:] != row_sub[:-1])
+    starts = np.flatnonzero(change).tolist()
+    ends = starts[1:] + [seq_len]
+
+    seen_examples: set[int] = set()
+    run_i = 0
+    n_runs = len(starts)
+    while run_i < n_runs:
+      eid = int(row_eid[starts[run_i]])
+      ex_runs: list[tuple[int, int, int]] = []
+      while run_i < n_runs and int(row_eid[starts[run_i]]) == eid:
+        s, e = starts[run_i], ends[run_i]
+        ex_runs.append((s, e, int(row_sub[s])))
+        run_i += 1
+      if eid >= 0:
+        if eid in seen_examples:
+          raise ValueError(
+              "example_ids/document_ids must be contiguous per example; interleaved IDs are not supported"
+          )
+        seen_examples.add(eid)
+
+      ex_start, ex_end = ex_runs[0][0], ex_runs[-1][1]
+      branch_subs = {sub for _, _, sub in ex_runs if sub != attend_all_subsegment_id}
+      if eid < 0 or len(branch_subs) <= 1:
+        yield b, ex_start, ex_end, None
+        continue
+
+      if ex_runs[0][2] == attend_all_subsegment_id:
+        p_start, p_end, _ = ex_runs[0]
+        branch_runs = ex_runs[1:]
+      else:
+        p_start = p_end = ex_start
+        branch_runs = ex_runs
+
+      prev_branch: Optional[int] = None
+      branches: list[tuple[int, int]] = []
+      for b_start, b_end, b_sub in branch_runs:
+        if b_sub >= attend_all_subsegment_id or (prev_branch is not None and b_sub <= prev_branch):
+          raise ValueError(
+              "Sibling-branch packing requires contiguous strictly increasing branch IDs below "
+              f"ATTEND_ALL_SUBSEGMENT_ID ({attend_all_subsegment_id}) after any shared prefix "
+              f"(unexpected subsegment_id={b_sub})"
+          )
+        prev_branch = b_sub
+        branches.append((b_start, b_end))
+      yield b, p_start, p_end, branches
+
+
+def build_v8_masking_metadata(
+    raw_doc: np.ndarray,
+    raw_subseg: Optional[np.ndarray],
+    raw_tok_type: Optional[np.ndarray],
+    positions: np.ndarray,
+    doc_rel_pos: np.ndarray,
+    *,
+    bidirectional_image_attention: bool = True,
+    attend_all_subsegment_id: int = _ATTEND_ALL_SUBSEGMENT_ID,
+) -> dict[str, np.ndarray]:
+  """Compute exact OLMo-3.5 v8 per-token masking and branched-EMo metadata arrays.
+
+  Matches ``olmo_core.nn.vision.multimodal.image_span_ids_from_token_types``,
+  ``olmo_core.nn.vision.branching.build_emo_branch_metadata``, and
+  ``olmo_core.nn.attention.Attention._apply_scalable_softmax``.
+  """
+  bsz, seq_len = raw_doc.shape
+  sub_in = (
+      raw_subseg.astype(np.int64, copy=False)
+      if raw_subseg is not None
+      else np.zeros((bsz, seq_len), dtype=np.int64)
+  )
+  tok_type_in = (
+      raw_tok_type.astype(np.int64, copy=False)
+      if raw_tok_type is not None
+      else np.zeros((bsz, seq_len), dtype=np.int64)
+  )
+
+  emo_seg = np.zeros((bsz, seq_len), dtype=np.int32)
+  emo_prefix_end = np.full((bsz, seq_len), -1, dtype=np.int32)
+  next_emo_seg = [0] * bsz
+  has_any_branches = False
+
+  for b, root_start, root_end, branches in _iter_validated_examples_np(
+      sub_in, raw_doc, attend_all_subsegment_id=attend_all_subsegment_id
+  ):
+    if root_end > root_start:
+      emo_seg[b, root_start:root_end] = next_emo_seg[b]
+      next_emo_seg[b] += 1
+    if branches is None:
+      continue
+    has_any_branches = True
+    parent_end = root_end - 1 if root_end > root_start else -1
+    for b_start, b_end in branches:
+      emo_seg[b, b_start:b_end] = next_emo_seg[b]
+      emo_prefix_end[b, b_start:b_end] = parent_end
+      next_emo_seg[b] += 1
+
+  if has_any_branches:
+    subsegment_ids = sub_in.astype(np.int32, copy=True)
+  else:
+    subsegment_ids = np.zeros((bsz, seq_len), dtype=np.int32)
+
+  if bidirectional_image_attention:
+    is_img = tok_type_in != 0
+    starts = is_img.copy()
+    if seq_len > 1:
+      same_run = is_img[:, 1:] & is_img[:, :-1] & (raw_doc[:, 1:] == raw_doc[:, :-1])
+      if has_any_branches:
+        same_run = same_run & (subsegment_ids[:, 1:] == subsegment_ids[:, :-1])
+      starts[:, 1:] = is_img[:, 1:] & (~same_run)
+    span_ids = np.cumsum(starts.astype(np.int32), axis=1, dtype=np.int32)
+    image_span_ids = np.where(is_img, span_ids, np.int32(0)).astype(np.int32)
+  else:
+    image_span_ids = np.zeros((bsz, seq_len), dtype=np.int32)
+
+  # Scalable-Softmax 0-indexed visible length (`visible_lengths - 1`).
+  ssmax_positions = (positions if has_any_branches else doc_rel_pos).astype(np.int32, copy=True)
+  if bidirectional_image_attention and np.any(image_span_ids > 0):
+    for b in range(bsz):
+      spans_b = image_span_ids[b]
+      max_span = int(spans_b.max())
+      if max_span > 0:
+        span_max = np.zeros(max_span + 1, dtype=np.int32)
+        np.maximum.at(span_max, spans_b, ssmax_positions[b])
+        is_img_b = spans_b > 0
+        ssmax_positions[b, is_img_b] = span_max[spans_b[is_img_b]]
+
+  return {
+      "image_span_ids": image_span_ids,
+      "subsegment_ids": subsegment_ids,
+      "ssmax_positions": ssmax_positions,
+      "emo_segment_ids": emo_seg,
+      "emo_branch_prefix_end": emo_prefix_end,
+  }
+
+
 def olmo_core_batch_to_maxtext_batch(
     batch: dict[str, Any],
     *,
@@ -524,6 +684,7 @@ def olmo_core_batch_to_maxtext_batch(
     pad_token_id: int = 100277,
     use_loss_weights: bool = True,
     include_router_token_mask: bool = True,
+    include_v8_masking: bool = False,
 ) -> dict[str, np.ndarray]:
   """Convert an ``OLMo-core`` multimodal collator/loader batch into an exact MaxText training batch.
 
@@ -567,6 +728,14 @@ def olmo_core_batch_to_maxtext_batch(
   else:
     raw_lm = (raw_labels >= 0).astype(np.float32)
 
+  raw_pos = _tensor_to_numpy(batch["position_ids"], np.int32) if batch.get("position_ids") is not None else None
+  raw_subseg = (
+      _tensor_to_numpy(batch["subsegment_ids"], np.int64) if batch.get("subsegment_ids") is not None else None
+  )
+  raw_tok_type = (
+      _tensor_to_numpy(batch["token_type_ids"], np.int64) if batch.get("token_type_ids") is not None else None
+  )
+
   if seq_in < target_seq:
     pad_len = target_seq - seq_in
     raw_in = np.pad(raw_in, ((0, 0), (0, pad_len)), constant_values=np.int32(pad_token_id))
@@ -574,6 +743,12 @@ def olmo_core_batch_to_maxtext_batch(
     raw_rtm = np.pad(raw_rtm, ((0, 0), (0, pad_len)), constant_values=False)
     raw_doc = np.pad(raw_doc, ((0, 0), (0, pad_len)), constant_values=np.int64(-1))
     raw_lm = np.pad(raw_lm, ((0, 0), (0, pad_len)), constant_values=np.float32(0.0))
+    if raw_pos is not None:
+      raw_pos = np.pad(raw_pos, ((0, 0), (0, pad_len)), constant_values=np.int32(0))
+    if raw_subseg is not None:
+      raw_subseg = np.pad(raw_subseg, ((0, 0), (0, pad_len)), constant_values=np.int64(0))
+    if raw_tok_type is not None:
+      raw_tok_type = np.pad(raw_tok_type, ((0, 0), (0, pad_len)), constant_values=np.int64(0))
 
   if int(padding_input_token_id) >= 0:
     inputs = np.where(raw_rtm, raw_in, np.int32(padding_input_token_id)).astype(np.int32, copy=False)
@@ -586,9 +761,12 @@ def olmo_core_batch_to_maxtext_batch(
   inputs_segmentation = np.cumsum(run_change, axis=1, dtype=np.int32)
 
   pos_base = np.broadcast_to(np.arange(target_seq, dtype=np.int32)[None, :], (bsz, target_seq))
-  if reset_positions_on_segment:
-    seg_start_idx = np.maximum.accumulate(np.where(run_change != 0, pos_base, 0), axis=1).astype(np.int32)
-    positions = (pos_base - seg_start_idx).astype(np.int32)
+  seg_start_idx = np.maximum.accumulate(np.where(run_change != 0, pos_base, 0), axis=1).astype(np.int32)
+  doc_rel_pos = (pos_base - seg_start_idx).astype(np.int32)
+  if raw_pos is not None and (reset_positions_on_segment or include_v8_masking):
+    positions = raw_pos.astype(np.int32, copy=False)
+  elif reset_positions_on_segment:
+    positions = doc_rel_pos
   else:
     positions = pos_base.copy()
 
@@ -689,6 +867,16 @@ def olmo_core_batch_to_maxtext_batch(
     out["loss_weights"] = (np.maximum(raw_lm, 0.0) * valid_token.astype(np.float32)).astype(np.float32)
   if include_router_token_mask:
     out["router_token_mask"] = valid_token.astype(np.int32)
+  if include_v8_masking:
+    out.update(
+        build_v8_masking_metadata(
+            raw_doc=raw_doc,
+            raw_subseg=raw_subseg,
+            raw_tok_type=raw_tok_type,
+            positions=positions,
+            doc_rel_pos=doc_rel_pos,
+        )
+    )
   return out
 
 
@@ -747,6 +935,9 @@ def save_maxtext_batch_npz(
     payload["loss_weights"] = np.asarray(batch["loss_weights"], dtype=np.float32)
   if "router_token_mask" in batch and batch["router_token_mask"] is not None:
     payload["router_token_mask"] = np.asarray(batch["router_token_mask"], dtype=np.int32)
+  for k in _V8_MASKING_KEYS:
+    if k in batch and batch[k] is not None:
+      payload[k] = np.asarray(batch[k], dtype=np.int32)
   if metadata is not None:
     payload["metadata_json"] = np.asarray(json.dumps(metadata))
 
@@ -864,6 +1055,7 @@ def _try_load_maxtext_batch_npz_seekable(
     sl: slice,
     use_loss_weights: bool,
     include_router_token_mask: bool,
+    include_v8_masking: bool = False,
 ) -> Optional[dict[str, np.ndarray]]:
   """Fast byte-range reader for uncompressed ``.npz`` archives (avoids full-file download when slicing rows)."""
   if sl.step not in (None, 1):
@@ -978,6 +1170,22 @@ def _try_load_maxtext_batch_npz_seekable(
           out["router_token_mask"] = np.asarray(rtm_raw, dtype=np.int32)
         else:
           out["router_token_mask"] = np.ones((bsz, seq_len), dtype=np.int32)
+      if include_v8_masking:
+        defaults = {
+            "image_span_ids": np.zeros((bsz, seq_len), dtype=np.int32),
+            "subsegment_ids": np.zeros((bsz, seq_len), dtype=np.int32),
+            "ssmax_positions": out["inputs_position"],
+            "emo_segment_ids": out["inputs_segmentation"],
+            "emo_branch_prefix_end": np.full((bsz, seq_len), -1, dtype=np.int32),
+        }
+        for k in _V8_MASKING_KEYS:
+          if f"{k}.npy" in zf.NameToInfo:
+            arr_raw = _read_contiguous_npy_rows(zf, raw_f, k, r_start, r_stop)
+            if arr_raw is None:
+              return None
+            out[k] = np.asarray(arr_raw, dtype=np.int32)
+          else:
+            out[k] = defaults[k]
       return out
   except ValueError:
     raise
@@ -996,6 +1204,7 @@ def load_maxtext_batch_npz(
     row_slice: Optional[slice] = None,
     use_loss_weights: bool = True,
     include_router_token_mask: bool = True,
+    include_v8_masking: bool = False,
 ) -> dict[str, np.ndarray]:
   """Load a pre-exported ``.npz`` batch from local disk or GCS and pad vision arrays to config caps."""
   sl = row_slice if row_slice is not None else slice(None)
@@ -1010,6 +1219,7 @@ def load_maxtext_batch_npz(
       sl=sl,
       use_loss_weights=use_loss_weights,
       include_router_token_mask=include_router_token_mask,
+      include_v8_masking=include_v8_masking,
   )
   if fast_loaded is not None:
     return fast_loaded
@@ -1090,6 +1300,19 @@ def load_maxtext_batch_npz(
         out["router_token_mask"] = np.asarray(z["router_token_mask"][sl], dtype=np.int32)
       else:
         out["router_token_mask"] = np.ones((bsz, seq_len), dtype=np.int32)
+    if include_v8_masking:
+      defaults = {
+          "image_span_ids": np.zeros((bsz, seq_len), dtype=np.int32),
+          "subsegment_ids": np.zeros((bsz, seq_len), dtype=np.int32),
+          "ssmax_positions": out["inputs_position"],
+          "emo_segment_ids": out["inputs_segmentation"],
+          "emo_branch_prefix_end": np.full((bsz, seq_len), -1, dtype=np.int32),
+      }
+      for k in _V8_MASKING_KEYS:
+        if k in z:
+          out[k] = np.asarray(z[k][sl], dtype=np.int32)
+        else:
+          out[k] = defaults[k]
   return out
 
 
@@ -1258,6 +1481,7 @@ class _PreExportedNpzHostLoader:
       dtype_mm: Any,
       use_loss_weights: bool,
       initial_batch_step: int = 0,
+      include_v8_masking: bool = False,
   ):
     root = epath.Path(batches_dir)
     if not root.exists():
@@ -1271,6 +1495,7 @@ class _PreExportedNpzHostLoader:
     self._max_pooled = int(max_pooled_patches_per_seq)
     self._dtype_mm = dtype_mm
     self._use_loss_weights = bool(use_loss_weights)
+    self._include_v8_masking = bool(include_v8_masking)
     self._step = int(initial_batch_step)
     self._shard_count = int(shard_count)
     self._per_host_batch = int(per_host_batch)
@@ -1294,6 +1519,7 @@ class _PreExportedNpzHostLoader:
         row_slice=self._row_slice,
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
+        include_v8_masking=self._include_v8_masking,
     )
     if batch["inputs"].shape[0] != self._per_host_batch:
       raise ValueError(
@@ -1341,6 +1567,7 @@ class _LiveMixtureHostLoader:
       prefetch_max_in_flight: Optional[int] = None,
       pack_buffer_size: Optional[int] = None,
       loader_state_checkpoint_dir: str = "",
+      include_v8_masking: bool = False,
   ):
     # Rows of each rank batch this host keeps (None: all). See OLMO_MM_LOADER_WORLD in _make_mm_loader_for_host.
     self._row_slice = row_slice
@@ -1398,6 +1625,7 @@ class _LiveMixtureHostLoader:
     self._dtype_mm = dtype_mm
     self._reset_positions = bool(reset_positions_on_segment)
     self._use_loss_weights = bool(use_loss_weights)
+    self._include_v8_masking = bool(include_v8_masking)
 
   def __iter__(self):
     return self
@@ -1417,6 +1645,7 @@ class _LiveMixtureHostLoader:
         padding_input_token_id=self._padding_input_token_id,
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
+        include_v8_masking=self._include_v8_masking,
     )
     if self._row_slice is not None:
       rank_rows = next(iter(out.values())).shape[0]
@@ -1444,6 +1673,7 @@ class _ProducerNpzHostLoader:
       max_pooled_patches_per_seq: int,
       dtype_mm: Any,
       use_loss_weights: bool,
+      include_v8_masking: bool = False,
   ):
     import concurrent.futures  # pylint: disable=import-outside-toplevel
     import subprocess  # pylint: disable=import-outside-toplevel
@@ -1480,6 +1710,7 @@ class _ProducerNpzHostLoader:
     self._max_pooled = int(max_pooled_patches_per_seq)
     self._dtype_mm = dtype_mm
     self._use_loss_weights = bool(use_loss_weights)
+    self._include_v8_masking = bool(include_v8_masking)
     self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     self._pending = None
 
@@ -1506,6 +1737,7 @@ class _ProducerNpzHostLoader:
         row_slice=None,
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
+        include_v8_masking=self._include_v8_masking,
     )
     os.remove(path)
     return batch
@@ -1570,7 +1802,8 @@ class _TrainedRowsHostLoader:
     out = {}
     for name, arr in batch.items():
       arr = np.asarray(arr)
-      full = np.zeros((len(self._take),) + arr.shape[1:], dtype=arr.dtype)
+      fill_val = -1 if name == "emo_branch_prefix_end" else 0
+      full = np.full((len(self._take),) + arr.shape[1:], fill_val, dtype=arr.dtype)
       full[self._real] = arr[self._take[self._real]]
       out[name] = full
     return out
@@ -1615,6 +1848,7 @@ def _make_mm_loader_for_host(
 
   n_crops, n_pooled, n_patches, patch_dim, pool_size = _resolve_vision_caps(config)
   use_loss_weights = bool(getattr(config, "olmo_use_loss_weights", False))
+  include_v8_masking = bool(getattr(config, "olmo_v8_multimodal_masking", False))
   resumed_step = 0 if is_eval else _detect_resumed_step(config)
 
   batches_dir = (getattr(config, "olmo_mm_batches_dir", "") or "").strip()
@@ -1635,6 +1869,7 @@ def _make_mm_loader_for_host(
         dtype_mm=config.dtype_mm,
         use_loss_weights=use_loss_weights,
         initial_batch_step=resumed_step,
+        include_v8_masking=include_v8_masking,
     )
 
   if not cfg_path:
@@ -1731,6 +1966,7 @@ def _make_mm_loader_for_host(
       num_workers=int(getattr(config, "olmo_mm_num_workers", 0)),
       seed_offset=0x1F1F1F1F if is_eval else 0,
       initial_batch_step=resumed_step,
+      include_v8_masking=include_v8_masking,
     )
 
   if os.environ.get("OLMO_MM_PRODUCER", "0") == "1":
@@ -1774,6 +2010,7 @@ def _make_mm_loader_for_host(
             initial_batch_step=resumed_step,
             loader_state_checkpoint_dir=loader_state_checkpoint_dir,
             row_slice=[row_slice.start, row_slice.stop] if row_slice is not None else None,
+            include_v8_masking=include_v8_masking,
         ),
     }
     max_logging.log(
@@ -1787,6 +2024,7 @@ def _make_mm_loader_for_host(
         max_pooled_patches_per_seq=n_pooled,
         dtype_mm=config.dtype_mm,
         use_loss_weights=use_loss_weights,
+        include_v8_masking=include_v8_masking,
     )
   elif host_ranks is None:
     loader = build_live(shard_index)

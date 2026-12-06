@@ -1986,6 +1986,7 @@ class NNXDecoder(nnx.Module):
       multimodal_input: None | MultimodalInput = None,
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings=None,
+      olmo_v8_meta: None | dict[str, Any] = None,
   ):
     cfg = self.config
     assert decoder_input_tokens.ndim == 2  # [batch, len]
@@ -2062,6 +2063,9 @@ class NNXDecoder(nnx.Module):
 
     if forced_routed_experts is not None:
       layer_kwargs["forced_routed_experts"] = forced_routed_experts
+
+    if self.is_olmoe3 and olmo_v8_meta is not None:
+      layer_kwargs["olmo_v8_meta"] = olmo_v8_meta
 
     if getattr(cfg, "using_pipeline_parallelism", False):
       logical_partition_spec = (
@@ -2268,6 +2272,7 @@ class NNXDecoder(nnx.Module):
               model_mode,
               slot,
               previous_chunk,
+              olmo_v8_meta=olmo_v8_meta,
           )
         elif self.is_deepseek4:
           y = self._apply_deepseek4_scanned_blocks(
@@ -2620,10 +2625,13 @@ class NNXDecoder(nnx.Module):
       model_mode,
       slot=None,
       previous_chunk=None,
+      olmo_v8_meta=None,
   ):
     """Applies OLMoE3 scanned blocks: the unrolled first cycle, then the scanned remainder."""
     cfg = self.config
     layer_call_kwargs = {"previous_chunk": previous_chunk, "slot": slot}
+    if olmo_v8_meta is not None:
+      layer_call_kwargs["olmo_v8_meta"] = olmo_v8_meta
 
     y, _ = self.layers_0(
         y,

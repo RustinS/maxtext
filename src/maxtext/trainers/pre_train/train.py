@@ -253,6 +253,18 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
         "encoder_images": encoder_images,
         "encoder_image_masks": encoder_image_masks,
     }
+  olmo_v8_meta = None
+  if getattr(config, "olmo_v8_multimodal_masking", False):
+    v8_keys = (
+        "image_span_ids",
+        "subsegment_ids",
+        "ssmax_positions",
+        "emo_segment_ids",
+        "emo_branch_prefix_end",
+        "router_token_mask",
+    )
+    olmo_v8_meta = {k: data[k] for k in v8_keys if k in data and data[k] is not None} or None
+  olmo_v8_kwargs = {"olmo_v8_meta": olmo_v8_meta} if olmo_v8_meta is not None else {}
   # Flax NNX model: forward pass, then pop Intermediates sown during it.
   logits = model(
       decoder_input_tokens=data["inputs"],
@@ -263,6 +275,7 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       decoder_target_tokens=data["targets"],
       decoder_target_mask=data["targets_segmentation"],
       **forced_routing_kwargs,
+      **olmo_v8_kwargs,
   )
   # mtp_losses and mtp_acceptance subclass nnx.Intermediate, and nnx type filters match
   # subclasses. Pop them before the generic Intermediate pop below, which would otherwise
@@ -459,7 +472,11 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       # that use its seq_aux_loss sum over layers (decoder + MTP); otherwise use moe_aux_loss_reduction.
       reduction = "sum" if moe.uses_megatron_seq_aux_loss(config) else getattr(config, "moe_aux_loss_reduction", "mean")
       moe_lb_loss = maxtext_utils.reduce_moe_aux_losses(moe_lb_losses, reduction)
-      if "router_token_mask" in data and data["router_token_mask"] is not None:
+      if (
+          not getattr(config, "olmo_v8_multimodal_masking", False)
+          and "router_token_mask" in data
+          and data["router_token_mask"] is not None
+      ):
         valid_router_tokens = jnp.maximum(jnp.sum(data["router_token_mask"].astype(jnp.float32)), 1.0)
         moe_lb_loss = moe_lb_loss * (jnp.asarray(data["inputs"].size, dtype=jnp.float32) / valid_router_tokens)
       loss = _add_aux_loss(loss, moe_lb_loss)

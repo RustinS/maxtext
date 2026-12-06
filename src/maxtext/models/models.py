@@ -216,6 +216,7 @@ class Transformer(nnx.Module):
       attention_metadata: dict[str, Any] | None = None,
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings: jax.Array | None = None,
+      olmo_v8_meta: dict[str, jax.Array] | None = None,
   ):
     """Applies the Zero-1 FSDP wrapped Transformer model.
 
@@ -322,6 +323,7 @@ class Transformer(nnx.Module):
         attention_metadata=attention_metadata,
         deepstack_visual_embeds=deepstack_visual_embeds,
         forced_routed_experts=forced_routed_experts,
+        olmo_v8_meta=olmo_v8_meta,
     )  # pytype: disable=wrong-keyword-args
     if isinstance(res, tuple) and len(res) == 4:
       logits, hidden_state, kv_caches, expert_indices = res

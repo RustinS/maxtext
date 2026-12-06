@@ -90,6 +90,15 @@ def get_input_data_sharding(config, mesh, rules=None):
       shardings["loss_weights"] = data_sharding
     if ds_type == "olmo_mm":
       shardings["router_token_mask"] = data_sharding
+      if bool(getattr(config, "olmo_v8_multimodal_masking", False)):
+        for v8_key in (
+            "image_span_ids",
+            "subsegment_ids",
+            "ssmax_positions",
+            "emo_segment_ids",
+            "emo_branch_prefix_end",
+        ):
+          shardings[v8_key] = data_sharding
     return shardings
   return data_sharding
 

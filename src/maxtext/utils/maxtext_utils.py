@@ -173,6 +173,15 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
     shaped_batch["loss_weights"] = jax.ShapeDtypeStruct(batch_shape, jnp.float32, sharding=_sh("loss_weights"))
   if getattr(getattr(config, "dataset_type", None), "value", str(getattr(config, "dataset_type", ""))) == "olmo_mm":
     shaped_batch["router_token_mask"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=_sh("router_token_mask"))
+    if bool(getattr(config, "olmo_v8_multimodal_masking", False)):
+      for v8_key in (
+          "image_span_ids",
+          "subsegment_ids",
+          "ssmax_positions",
+          "emo_segment_ids",
+          "emo_branch_prefix_end",
+      ):
+        shaped_batch[v8_key] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=_sh(v8_key))
   if config.use_multimodal:
     is_olmo_mm = (
         getattr(getattr(config, "vision_encoder_block", None), "value", str(getattr(config, "vision_encoder_block", "")))

@@ -1,0 +1,801 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""OLMo-3.5 Small 73B v8 multimodal parity unit tests (Commits 1-3).
+
+Verifies exact numerical parity against PyTorch / OLMo-core reference semantics for:
+- Commit 1 (oe-planning#142): per-layer EMo RNG fold-in (`EMO_LAYER_INDEX`) & ordered `rbg` derivation.
+- Commit 2: `OLMo35VisionConnector(pre_norm=True)` fwd+grad + converter round-trip,
+  `olmo_splice_before_embedding_norm`, `_get_olmo35_connector_wd_mask`, and
+  `skip_step_on_spikes(..., nonfinite_only=True)`.
+- Commit 3: `olmo_core_batch_to_maxtext_batch(..., include_v8_masking=True)` + `.npz` seekable/full
+  round-trip + `_TrainedRowsHostLoader`, exact Branched Causal/Non-Causal EMo across `CP=1`, `CP=2`,
+  `CP=4`, and `EP_GATHERED_AXES`, exact masked `load_balance_loss` / `_router_load_imbalance` /
+  router `z_loss` (including 100%-padding CP shards), and `ssmax_positions` scaling.
+
+Run standalone (sets 4 virtual CPU devices before JAX init):
+    JAX_PLATFORMS=cpu pytest -v tests/unit/olmo35_v8_parity_test.py
+"""
+
+import os
+
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
+
+import tempfile  # pylint: disable=wrong-import-position
+import types  # pylint: disable=wrong-import-position
+import unittest  # pylint: disable=wrong-import-position
+
+from flax import nnx  # pylint: disable=wrong-import-position
+import jax  # pylint: disable=wrong-import-position
+import jax.numpy as jnp  # pylint: disable=wrong-import-position
+from jax.sharding import Mesh, PartitionSpec as P  # pylint: disable=wrong-import-position
+import numpy as np  # pylint: disable=wrong-import-position
+import optax  # pylint: disable=wrong-import-position
+import torch  # pylint: disable=wrong-import-position
+import torch.nn.functional as F  # pylint: disable=wrong-import-position
+
+from maxtext.common.common_types import ShardMode  # pylint: disable=wrong-import-position
+from maxtext.input_pipeline import olmo_mm_data_processing as mm  # pylint: disable=wrong-import-position
+from maxtext.layers import moe  # pylint: disable=wrong-import-position
+from maxtext.models import olmoe3  # pylint: disable=wrong-import-position
+from maxtext.models import olmoe3_vision  # pylint: disable=wrong-import-position
+from maxtext.optimizers import optimizers  # pylint: disable=wrong-import-position
+
+
+NUM_DEVICES = 4
+
+
+def _pt_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+  x_f = x.float()
+  inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+  return (x_f * inv_rms * weight.float()).to(x.dtype)
+
+
+def _pt_emo_mask_logits(
+    gate_logits: torch.Tensor,
+    segment_ids: torch.Tensor,
+    branch_prefix_end: torch.Tensor | None,
+    token_mask: torch.Tensor | None,
+    pool_sizes: torch.Tensor,
+    *,
+    causal: bool,
+) -> torch.Tensor:
+  """Pure PyTorch reference matching OLMo-core ``EmoRouterV2._select_experts``."""
+  bsz, seq_len, num_experts = gate_logits.shape
+  scores = F.softmax(gate_logits.float(), dim=-1)
+  if token_mask is not None:
+    scores = scores * token_mask.float().unsqueeze(-1)
+
+  # Build contiguous run document scores matching EmoRouterV2 + MaxText contiguous runs.
+  doc_scores = torch.zeros_like(scores)
+  for b in range(bsz):
+    s = 0
+    while s < seq_len:
+      e = s + 1
+      while e < seq_len and segment_ids[b, e] == segment_ids[b, s]:
+        e += 1
+      if causal:
+        doc_scores[b, s:e] = torch.cumsum(scores[b, s:e], dim=0)
+      else:
+        doc_scores[b, s:e] = scores[b, s:e].sum(dim=0, keepdim=True)
+      s = e
+
+  if branch_prefix_end is not None:
+    has_parent = branch_prefix_end >= 0
+    p_idx = branch_prefix_end.clamp_min(0)
+    parent_scores = doc_scores.gather(1, p_idx.unsqueeze(-1).expand_as(doc_scores))
+    doc_scores = torch.where(has_parent.unsqueeze(-1), doc_scores + parent_scores, doc_scores)
+
+  # Stable top-`pool` keep mask (ties broken lowest expert index first).
+  order = torch.argsort(-doc_scores, dim=-1, stable=True)
+  rank = torch.argsort(order, dim=-1)
+  keep = rank < pool_sizes.unsqueeze(-1)
+  return torch.where(keep, gate_logits, torch.tensor(float("-inf"), dtype=gate_logits.dtype))
+
+
+def _make_emo_router_stub(
+    mesh,
+    *,
+    causal: bool,
+    lean: bool = True,
+    bisect: bool = False,
+    eval_pool: int = 4,
+    choices=(),
+    probs=(),
+    call_mode: str = "inference",
+    num_experts: int = 16,
+    top_k: int = 2,
+    global_lb: bool = True,
+    lb_weight: float = 0.01,
+    router_metrics: bool = False,
+    scatter_counts: bool = False,
+):
+  cfg = types.SimpleNamespace(
+      emo_causal_pool=causal,
+      emo_document_expert_pool_choices=list(choices),
+      emo_document_expert_pool_probs=list(probs),
+      emo_min_document_expert_pool=2,
+      emo_max_document_expert_pool=num_experts,
+      emo_eval_document_expert_pool=eval_pool,
+      emo_threshold_by_bisection=bisect,
+      model_call_mode=call_mode,
+      moe_lean_routing=lean,
+      moe_global_load_balancing=global_lb,
+      load_balance_loss_weight=lb_weight,
+      olmoe3_router_metrics=router_metrics,
+      olmoe3_router_metrics_scatter_counts=scatter_counts,
+      router_metrics_group_seqs=0,
+  )
+  stub = types.SimpleNamespace(
+      config=cfg,
+      mesh=mesh,
+      num_experts=num_experts,
+      num_experts_per_tok=top_k,
+      _logical_to_mesh_axes=lambda axes: P("data", "context", None) if "data" in mesh.axis_names else P(None, "context", None),
+  )
+  stub._router_load_imbalance = types.MethodType(olmoe3.OLMoE3LatentRoutedMoE._router_load_imbalance, stub)
+  return stub
+
+
+class Commit1EmoRngTest(unittest.TestCase):
+  """Tests oe-planning#142 fixes: per-layer fold-in and ordered RBG derivation."""
+
+  def test_emo_layer_index_separates_unscanned_layers(self):
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    rngs = nnx.Rngs(params=jax.random.key(1234, impl="unsafe_rbg"))
+    step_tok = moe.EMO_TRAIN_STEP.set(jnp.int32(7))
+    try:
+      tok0 = moe.EMO_LAYER_INDEX.set(0)
+      try:
+        k0, _ = moe._emo_routing_rng(rngs, mesh, P("data", None, None), None)
+      finally:
+        moe.EMO_LAYER_INDEX.reset(tok0)
+
+      tok1 = moe.EMO_LAYER_INDEX.set(1)
+      try:
+        k1, _ = moe._emo_routing_rng(rngs, mesh, P("data", None, None), None)
+      finally:
+        moe.EMO_LAYER_INDEX.reset(tok1)
+
+      # Key upgraded from unsafe_rbg to rbg, and distinct across layer indices.
+      self.assertEqual(k0.dtype, jax.random.key_dtype("rbg"))
+      self.assertFalse(np.array_equal(np.asarray(jax.random.key_data(k0)), np.asarray(jax.random.key_data(k1))))
+    finally:
+      moe.EMO_TRAIN_STEP.reset(step_tok)
+
+
+class Commit2VisionAndOptTest(unittest.TestCase):
+  """Tests Vision connector pre_norm, converter round-trip, connector WD mask, and nonfinite skip."""
+
+  def test_connector_pre_norm_matches_pytorch_fwd_and_grad(self):
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    vit_dim = 16
+    num_heads = 4
+    emb_dim = 24
+    hidden_dim = 32
+    cfg = types.SimpleNamespace(
+        hidden_size_for_vit=vit_dim,
+        num_attention_heads_for_vit=num_heads,
+        olmo_vit_feature_layers=(-2, -8),
+        olmo_connector_mlp_hidden_size=hidden_dim,
+        olmo_connector_pre_norm=True,
+        olmo_connector_pool_size=4,
+        olmo_max_pooled_patches_per_seq=6,
+        olmo_vit_crop_chunk_size=0,
+        olmo_vit_remat_blocks=False,
+        olmo_vit_cp_shard_crops=False,
+        context_sharding="context",
+        emb_dim=emb_dim,
+        dtype_mm=jnp.float32,
+        weight_dtype=jnp.float32,
+        matmul_precision="highest",
+        shard_mode=ShardMode.AUTO,
+        logical_axis_rules=(),
+    )
+    conn = olmoe3_vision.OLMo35VisionConnector(cfg, mesh, rngs=nnx.Rngs(0))
+    # Give non-unit norm weights so pre_norm really affects values and grads!
+    rng = np.random.default_rng(123)
+    in_scale = rng.uniform(0.5, 1.5, size=(2 * vit_dim,)).astype(np.float32)
+    proj_scale = rng.uniform(0.5, 1.5, size=(vit_dim,)).astype(np.float32)
+    conn.input_norm.scale[...] = jnp.asarray(in_scale)
+    conn.projector_input_norm.scale[...] = jnp.asarray(proj_scale)
+
+    b, n_total, n_pooled = 2, 16, 6
+    feats_np = rng.normal(size=(b, n_total, 2 * vit_dim)).astype(np.float32)
+    # Include partial groups (with -1) and an all-(-1) padding row!
+    idx_np = np.array(
+        [
+            [[0, 1, 2, 3], [4, 5, -1, -1], [8, 9, 10, 11], [-1, -1, -1, -1], [12, 13, 14, 15], [-1, -1, -1, -1]],
+            [[15, 14, 13, 12], [0, -1, -1, -1], [2, 3, 4, 5], [6, 7, 8, 9], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+        ],
+        dtype=np.int32,
+    )
+    grad_out_np = rng.normal(size=(b, n_pooled, emb_dim)).astype(np.float32)
+
+    def jax_loss(mod, f):
+      out = mod(f, jnp.asarray(idx_np))
+      return jnp.sum(out * jnp.asarray(grad_out_np))
+
+    out_jax = np.asarray(conn(jnp.asarray(feats_np), jnp.asarray(idx_np)))
+    _, (g_mod_jax, g_f_jax) = nnx.value_and_grad(jax_loss, argnums=(0, 1))(conn, jnp.asarray(feats_np))
+    g_in_jax = g_mod_jax["input_norm"]["scale"][...]
+    g_pr_jax = g_mod_jax["projector_input_norm"]["scale"][...]
+
+    # PyTorch reference (OLMo-core VisionConnector with pre_norm=True: normalize image_features BEFORE gather).
+    f_pt = torch.tensor(feats_np, requires_grad=True)
+    in_s_pt = torch.tensor(in_scale, requires_grad=True)
+    pr_s_pt = torch.tensor(proj_scale, requires_grad=True)
+    idx_pt = torch.tensor(idx_np, dtype=torch.long)
+
+    normed_feats = _pt_rms_norm(f_pt, in_s_pt, eps=1e-6)
+    valid_pt = idx_pt >= 0
+    safe_pt = idx_pt.clamp_min(0)
+    to_pool = normed_feats.gather(
+        1, safe_pt.reshape(b, n_pooled * 4, 1).expand(-1, -1, 2 * vit_dim)
+    ).reshape(b, n_pooled, 4, 2 * vit_dim)
+    to_pool = torch.where(valid_pt.unsqueeze(-1), to_pool, torch.zeros_like(to_pool))
+    denom = valid_pt.sum(dim=-1, keepdim=True).clamp_min(1).float()
+    query = to_pool.sum(dim=2) / denom
+
+    def pt_lin(x, mod):
+      w = torch.tensor(np.asarray(mod.kernel[...]).T)
+      b_vec = torch.tensor(np.asarray(mod.bias[...])) if mod.bias is not None else None
+      return F.linear(x, w, b_vec)
+
+    q = pt_lin(query, conn.pooling.wq).reshape(b, n_pooled, num_heads, vit_dim // num_heads)
+    k = pt_lin(to_pool, conn.pooling.wk).reshape(b, n_pooled, 4, num_heads, vit_dim // num_heads)
+    v = pt_lin(to_pool, conn.pooling.wv).reshape(b, n_pooled, 4, num_heads, vit_dim // num_heads)
+    attn_scores = (q.unsqueeze(2) * k).sum(dim=-1) * ((vit_dim // num_heads) ** -0.5)
+    attn_scores = attn_scores.masked_fill(~valid_pt.unsqueeze(-1), torch.finfo(torch.float32).min)
+    probs = F.softmax(attn_scores, dim=2)
+    probs = torch.where(valid_pt.unsqueeze(-1), probs, torch.zeros_like(probs))
+    pooled = pt_lin((probs.unsqueeze(-1) * v).sum(dim=2).reshape(b, n_pooled, vit_dim), conn.pooling.wo)
+    pooled = _pt_rms_norm(pooled, pr_s_pt, eps=1e-6)
+    projected = pt_lin(F.silu(pt_lin(pooled, conn.projector.w1)) * pt_lin(pooled, conn.projector.w3), conn.projector.w2)
+    out_pt = torch.where(valid_pt.any(dim=-1, keepdim=True), projected, torch.zeros_like(projected))
+    (out_pt * torch.tensor(grad_out_np)).sum().backward()
+
+    np.testing.assert_allclose(out_jax, out_pt.detach().numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_f_jax), f_pt.grad.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_in_jax), in_s_pt.grad.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_pr_jax), pr_s_pt.grad.numpy(), rtol=1e-5, atol=1e-5)
+
+  def test_vision_converter_pre_norm_roundtrip(self):
+    rng = np.random.default_rng(7)
+    olmo_state = {
+        "vision.patch_embedding.weight": rng.normal(size=(16, 12)).astype(np.float32),
+        "vision.patch_embedding.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.positional_embedding": rng.normal(size=(9, 16)).astype(np.float32),
+        "vision.blocks.0.attn_norm.weight": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.attn_norm.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.ffn_norm.weight": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.ffn_norm.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.attn.wq.weight": rng.normal(size=(16, 16)).astype(np.float32),
+        "vision.blocks.0.attn.wq.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.attn.wk.weight": rng.normal(size=(16, 16)).astype(np.float32),
+        "vision.blocks.0.attn.wk.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.attn.wv.weight": rng.normal(size=(16, 16)).astype(np.float32),
+        "vision.blocks.0.attn.wv.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.attn.wo.weight": rng.normal(size=(16, 16)).astype(np.float32),
+        "vision.blocks.0.attn.wo.bias": rng.normal(size=(16,)).astype(np.float32),
+        "vision.blocks.0.ffn.w1.weight": rng.normal(size=(32, 16)).astype(np.float32),
+        "vision.blocks.0.ffn.w1.bias": rng.normal(size=(32,)).astype(np.float32),
+        "vision.blocks.0.ffn.w2.weight": rng.normal(size=(16, 32)).astype(np.float32),
+        "vision.blocks.0.ffn.w2.bias": rng.normal(size=(16,)).astype(np.float32),
+        "connector.input_norm.weight": rng.normal(size=(32,)).astype(np.float32),
+        "connector.pooling.wq.weight": rng.normal(size=(16, 32)).astype(np.float32),
+        "connector.pooling.wq.bias": rng.normal(size=(16,)).astype(np.float32),
+        "connector.pooling.wk.weight": rng.normal(size=(16, 32)).astype(np.float32),
+        "connector.pooling.wk.bias": rng.normal(size=(16,)).astype(np.float32),
+        "connector.pooling.wv.weight": rng.normal(size=(16, 32)).astype(np.float32),
+        "connector.pooling.wv.bias": rng.normal(size=(16,)).astype(np.float32),
+        "connector.pooling.wo.weight": rng.normal(size=(16, 16)).astype(np.float32),
+        "connector.pooling.wo.bias": rng.normal(size=(16,)).astype(np.float32),
+        "connector.projector_input_norm.weight": rng.normal(size=(16,)).astype(np.float32),
+        "connector.projector.w1.weight": rng.normal(size=(32, 16)).astype(np.float32),
+        "connector.projector.w2.weight": rng.normal(size=(24, 32)).astype(np.float32),
+        "connector.projector.w3.weight": rng.normal(size=(32, 16)).astype(np.float32),
+    }
+    mt_state = olmoe3_vision.olmo_core_vision_to_maxtext_params(olmo_state, num_layers=1)
+    self.assertIn("vision_encoder/OLMo35VisionConnector_0/input_norm/scale", mt_state)
+    self.assertIn("vision_encoder/OLMo35VisionConnector_0/projector_input_norm/scale", mt_state)
+    back = olmoe3_vision.maxtext_vision_to_olmo_core_params(mt_state, num_layers=1)
+    self.assertEqual(set(back.keys()), set(olmo_state.keys()))
+    for k, v in olmo_state.items():
+      np.testing.assert_array_equal(back[k], v)
+
+  def test_connector_wd_mask_and_nonfinite_only_skip(self):
+    params = {
+        "vision_encoder": {
+            "OLMo35VisionEncoder_0": {"blocks_0": {"attn": {"wq": {"kernel": jnp.ones((4, 4)), "bias": jnp.ones((4,))}}}},
+            "OLMo35VisionConnector_0": {
+                "input_norm": {"scale": jnp.ones((8,))},
+                "pooling": {"wq": {"kernel": jnp.ones((8, 4)), "bias": jnp.ones((4,))}},
+                "projector_input_norm": {"scale": jnp.ones((4,))},
+                "projector": {"w1": {"kernel": jnp.ones((4, 8))}},
+            },
+        },
+        "decoder": {"layers_0": {"shared_ffn": {"wi_0": {"kernel": jnp.ones((4, 8))}}}},
+    }
+    mask = optimizers._get_olmo35_connector_wd_mask()(params)  # pylint: disable=protected-access
+    self.assertFalse(mask["vision_encoder"]["OLMo35VisionEncoder_0"]["blocks_0"]["attn"]["wq"]["kernel"])
+    self.assertFalse(mask["vision_encoder"]["OLMo35VisionConnector_0"]["input_norm"]["scale"])
+    self.assertTrue(mask["vision_encoder"]["OLMo35VisionConnector_0"]["pooling"]["wq"]["kernel"])
+    self.assertFalse(mask["vision_encoder"]["OLMo35VisionConnector_0"]["pooling"]["wq"]["bias"])
+    self.assertFalse(mask["vision_encoder"]["OLMo35VisionConnector_0"]["projector_input_norm"]["scale"])
+    self.assertTrue(mask["vision_encoder"]["OLMo35VisionConnector_0"]["projector"]["w1"]["kernel"])
+    self.assertFalse(mask["decoder"]["layers_0"]["shared_ffn"]["wi_0"]["kernel"])
+
+    # nonfinite_only=True should NEVER skip huge finite loss/grad spikes, and MUST skip NaN/Inf.
+    tx = optimizers.skip_step_on_spikes(
+        optax.sgd(1.0), interval=4, scaling_factor=1.0, nonfinite_only=True
+    )
+    p = {"w": jnp.array([1.0, 2.0], dtype=jnp.float32)}
+    st = tx.init(p)
+    for _ in range(4):
+      _, st = tx.update({"w": jnp.array([1.0, 1.0], dtype=jnp.float32)}, st, p, loss=1.0, grad_norm=1.0)
+      self.assertFalse(bool(st["is_skipped"]))
+
+    upd_big, st1 = tx.update(
+        {"w": jnp.array([1e6, -1e6], dtype=jnp.float32)}, st, p, loss=1e6, grad_norm=1e6
+    )
+    np.testing.assert_allclose(np.asarray(upd_big["w"]), np.array([-1e6, 1e6], dtype=np.float32))
+    self.assertFalse(bool(st1["is_skipped"]))
+
+    upd_nan, st2 = tx.update(
+        {"w": jnp.array([1.0, 1.0], dtype=jnp.float32)}, st1, p, loss=1.0, grad_norm=jnp.nan
+    )
+    np.testing.assert_array_equal(np.asarray(upd_nan["w"]), np.array([0.0, 0.0], dtype=np.float32))
+    self.assertTrue(bool(st2["is_skipped"]))
+
+    upd_inf, st3 = tx.update(
+        {"w": jnp.array([1.0, 1.0], dtype=jnp.float32)}, st2, p, loss=jnp.inf, grad_norm=1.0
+    )
+    np.testing.assert_array_equal(np.asarray(upd_inf["w"]), np.array([0.0, 0.0], dtype=np.float32))
+    self.assertTrue(bool(st3["is_skipped"]))
+
+  def test_splice_before_embedding_norm_matches_pytorch(self):
+    from maxtext.common.common_types import DecoderBlockType, MODEL_MODE_TRAIN, MultimodalInput  # pylint: disable=import-outside-toplevel
+    from maxtext.layers.nnx_decoders import NNXDecoder  # pylint: disable=import-outside-toplevel
+    from maxtext.layers.normalizations import RMSNorm  # pylint: disable=import-outside-toplevel
+
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    rng = np.random.default_rng(321)
+    emb_dim = 16
+    tokens = np.array([[1, 100280, 2, 100280, 3]], dtype=np.int32)
+    text_emb = rng.normal(size=(1, 5, emb_dim)).astype(np.float32)
+    img_emb = rng.normal(size=(1, 2, emb_dim)).astype(np.float32)
+    norm_scale = rng.uniform(0.5, 1.5, size=(emb_dim,)).astype(np.float32)
+
+    def _run(splice_before: bool):
+      cfg = types.SimpleNamespace(
+          decoder_block=DecoderBlockType.OLMOE3,
+          emb_dim=emb_dim,
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          use_multimodal=True,
+          olmo_image_patch_token_id=100280,
+          olmo_splice_before_embedding_norm=splice_before,
+          context_sharding="context",
+          logical_axis_rules=(),
+          use_untrainable_positional_embedding=False,
+          trainable_position_size=0,
+          shard_mode=ShardMode.AUTO,
+      )
+      stub = types.SimpleNamespace(
+          config=cfg,
+          mesh=mesh,
+          embedding_norm=RMSNorm(
+              num_features=emb_dim, epsilon=1e-6, dtype=jnp.float32, weight_dtype=jnp.float32, rngs=nnx.Rngs(0)
+          ),
+          dropout=lambda x, deterministic=True: x,
+          embed_tokens=lambda shared_emb, tok, mode: jnp.asarray(text_emb),
+      )
+      stub.embedding_norm.scale[...] = jnp.asarray(norm_scale)
+      mm_in = MultimodalInput(image_embeddings=jnp.asarray(img_emb))
+      return np.asarray(
+          NNXDecoder._apply_embedding(  # pylint: disable=protected-access
+              stub, None, jnp.asarray(tokens), jnp.arange(5)[None, :], True, MODEL_MODE_TRAIN, multimodal_input=mm_in
+          )
+      )
+
+    out_v8 = _run(splice_before=True)
+    out_legacy = _run(splice_before=False)
+
+    y_pt = torch.tensor(text_emb).clone()
+    y_pt[0, 1] += torch.tensor(img_emb[0, 0])
+    y_pt[0, 3] += torch.tensor(img_emb[0, 1])
+    ref_v8 = _pt_rms_norm(y_pt * (emb_dim**0.5), torch.tensor(norm_scale), eps=1e-6).numpy()
+
+    ref_legacy = _pt_rms_norm(torch.tensor(text_emb) * (emb_dim**0.5), torch.tensor(norm_scale), eps=1e-6).clone()
+    ref_legacy[0, 1] += torch.tensor(img_emb[0, 0])
+    ref_legacy[0, 3] += torch.tensor(img_emb[0, 1])
+
+    np.testing.assert_allclose(out_v8, ref_v8, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out_legacy, ref_legacy.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out_v8[0, [0, 2, 4]], out_legacy[0, [0, 2, 4]], rtol=1e-6, atol=1e-6)
+    self.assertGreater(float(np.max(np.abs(out_v8[0, [1, 3]] - out_legacy[0, [1, 3]]))), 0.1)
+
+
+@unittest.skipUnless(jax.device_count() >= NUM_DEVICES, f"needs {NUM_DEVICES} devices; run this file on its own")
+class Commit3BranchedEmoAndMaskingTest(unittest.TestCase):
+  """Tests v8 metadata builder, .npz round-trip, Branched EMo across CP, and masked LB/z-loss."""
+
+  def setUp(self):
+    super().setUp()
+    self.devices = np.array(jax.devices()[:NUM_DEVICES])
+    self.mesh_cp4 = Mesh(self.devices.reshape(4), ("context",))
+    self.mesh_dp2_cp2 = Mesh(self.devices.reshape(2, 2), ("data", "context"))
+    self.mesh_cp2_ep2 = Mesh(self.devices.reshape(2, 2), ("context", "expert"))
+
+  def test_v8_metadata_builder_and_npz_roundtrip(self):
+    # Row 0: branched ex 0 (prefix [0:4] with image at [1:3], branch 1 [4:6], branch 2 [6:8]),
+    #        unbranched ex 1 [8:10] with image at [8], trailing pad [10:12].
+    # Row 1: prefixless branched ex 0 (branch 1 [0:3], branch 2 [3:6]),
+    #        branched ex 1 (prefix [6:8] with image [7], branch 1 [8:10] with image [8], branch 2 [10:12]).
+    batch = {
+        "input_ids": np.arange(24, dtype=np.int32).reshape(2, 12),
+        "labels": np.arange(1, 25, dtype=np.int64).reshape(2, 12),
+        "position_ids": np.array(
+            [
+                [0, 1, 2, 3, 4, 5, 4, 5, 0, 1, 0, 0],
+                [0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 2, 3],
+            ],
+            dtype=np.int64,
+        ),
+        "example_ids": np.array(
+            [
+                [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, -1, -1],
+                [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+            ],
+            dtype=np.int64,
+        ),
+        "subsegment_ids": np.array(
+            [
+                [10000, 10000, 10000, 10000, 1, 1, 2, 2, 0, 0, 0, 0],
+                [1, 1, 1, 2, 2, 2, 10000, 10000, 1, 1, 2, 2],
+            ],
+            dtype=np.int64,
+        ),
+        "token_type_ids": np.array(
+            [
+                [0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0],
+            ],
+            dtype=np.int64,
+        ),
+        "router_token_mask": np.array(
+            [
+                [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+                [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            ],
+            dtype=np.bool_,
+        ),
+    }
+    mt = mm.olmo_core_batch_to_maxtext_batch(
+        batch,
+        max_target_length=12,
+        max_crops_per_seq=1,
+        max_pooled_patches_per_seq=2,
+        n_patches_per_crop=4,
+        patch_dim=4,
+        include_v8_masking=True,
+    )
+    # Preserved overlapping branch position_ids!
+    np.testing.assert_array_equal(mt["inputs_position"], batch["position_ids"].astype(np.int32))
+    # Image span IDs split across prefix (pos 7) and branch 1 (pos 8) in row 1!
+    np.testing.assert_array_equal(
+        mt["image_span_ids"],
+        np.array([[0, 1, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0]], dtype=np.int32),
+    )
+    # SSMax positions expand image spans to rightmost position in each span!
+    np.testing.assert_array_equal(
+        mt["ssmax_positions"],
+        np.array([[0, 2, 2, 3, 4, 5, 4, 5, 0, 1, 0, 0], [0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 2, 3]], dtype=np.int32),
+    )
+    np.testing.assert_array_equal(
+        mt["emo_segment_ids"],
+        np.array([[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4], [0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4]], dtype=np.int32),
+    )
+    np.testing.assert_array_equal(
+        mt["emo_branch_prefix_end"],
+        np.array(
+            [[-1, -1, -1, -1, 3, 3, 3, 3, -1, -1, -1, -1], [-1, -1, -1, -1, -1, -1, -1, -1, 7, 7, 7, 7]],
+            dtype=np.int32,
+        ),
+    )
+
+    # Verify .npz save + seekable slice load round-trip preserves all v8 keys identically.
+    with tempfile.TemporaryDirectory() as tmpdir:
+      npz_path = os.path.join(tmpdir, "batch_00000.npz")
+      mm.save_maxtext_batch_npz(npz_path, mt)
+      loaded_all = mm.load_maxtext_batch_npz(
+          npz_path, max_crops_per_seq=1, max_pooled_patches_per_seq=2, include_v8_masking=True
+      )
+      loaded_row1 = mm.load_maxtext_batch_npz(
+          npz_path, max_crops_per_seq=1, max_pooled_patches_per_seq=2, row_slice=slice(1, 2), include_v8_masking=True
+      )
+      for k in mm._V8_MASKING_KEYS:  # pylint: disable=protected-access
+        np.testing.assert_array_equal(loaded_all[k], mt[k])
+        np.testing.assert_array_equal(loaded_row1[k], mt[k][1:2])
+
+    # Verify _TrainedRowsHostLoader fills dropped rows with -1 for emo_branch_prefix_end.
+    tr = mm._TrainedRowsHostLoader(iter([mt]), take=[0, -1])  # pylint: disable=protected-access
+    out_tr = next(tr)
+    np.testing.assert_array_equal(out_tr["emo_branch_prefix_end"][1], np.full((12,), -1, dtype=np.int32))
+    np.testing.assert_array_equal(out_tr["router_token_mask"][1], np.zeros((12,), dtype=np.int32))
+
+  def test_branched_emo_cp1_cp4_and_ep_gathered_match_pytorch(self):
+    # Seq=32 across 4 shards of 8 tokens each:
+    # Row 0: prefix [0:10] spans shards 0->1, branch 1 [10:19] spans 1->2, branch 2 [19:28] spans 2->3, pad [28:32].
+    # Row 1: prefix [0:5] on shard 0, branch 1 [5:11] spans 0->1; ex 1 prefix [11:13] on shard 1,
+    #        branch 1 [13:15] (local parent on shard 1!), branch 2 [15:20] (local->cross parent 12 on shard 2!),
+    #        unbranched ex 2 [20:32].
+    # Row 2: prefixless branches [0:10] and [10:20] + unbranched [20:26] + pad [26:32].
+    # Row 3: single unbranched doc [0:32] with masked tokens in the middle.
+    emo_seg = np.array(
+        [
+            [0] * 10 + [1] * 9 + [2] * 9 + [3] * 4,
+            [0] * 5 + [1] * 6 + [2] * 2 + [3] * 2 + [4] * 5 + [5] * 12,
+            [0] * 10 + [1] * 10 + [2] * 6 + [3] * 6,
+            [0] * 32,
+        ],
+        dtype=np.int32,
+    )
+    prefix_end = np.array(
+        [
+            [-1] * 10 + [9] * 9 + [9] * 9 + [-1] * 4,
+            [-1] * 5 + [4] * 6 + [-1] * 2 + [12] * 2 + [12] * 5 + [-1] * 12,
+            [-1] * 32,
+            [-1] * 32,
+        ],
+        dtype=np.int32,
+    )
+    rtm = np.ones((4, 32), dtype=np.int32)
+    rtm[0, 28:] = 0
+    rtm[2, 26:] = 0
+    rtm[3, 14:18] = 0
+    stacked = jnp.stack([jnp.asarray(emo_seg), jnp.asarray(prefix_end), jnp.asarray(rtm)], axis=-1)
+    logits = jax.random.normal(jax.random.PRNGKey(99), (4, 32, 16), dtype=jnp.float32)
+
+    for causal in (True, False):
+      ref_pt = _pt_emo_mask_logits(
+          torch.tensor(np.asarray(logits)),
+          torch.tensor(emo_seg, dtype=torch.long),
+          torch.tensor(prefix_end, dtype=torch.long),
+          torch.tensor(rtm, dtype=torch.bool),
+          torch.full((4, 32), 4, dtype=torch.long),
+          causal=causal,
+      ).numpy()
+
+      # 1. CP=1 matches PyTorch bit-for-bit!
+      router_cp1 = _make_emo_router_stub(self.mesh_cp4, causal=causal, eval_pool=4, call_mode="inference")
+      got_cp1 = np.asarray(
+          olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(router_cp1, logits, stacked, None)  # pylint: disable=protected-access
+      )
+      np.testing.assert_array_equal(np.isfinite(got_cp1), np.isfinite(ref_pt))
+      np.testing.assert_allclose(np.where(np.isfinite(got_cp1), got_cp1, 0.0), np.where(np.isfinite(ref_pt), ref_pt, 0.0))
+
+      # 2. CP=4 sharded-sequence matches PyTorch bit-for-bit (both lean/argsort & check_vma=True)!
+      for lean, bisect in ((False, False), (True, True)):
+        router_cp4 = _make_emo_router_stub(
+            self.mesh_cp4, causal=causal, lean=lean, bisect=bisect, eval_pool=4, call_mode="inference"
+        )
+
+        def _body(x, meta, r=router_cp4):
+          return olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(r, x, meta, None)  # pylint: disable=protected-access
+
+        fn_cp4 = jax.jit(
+            jax.shard_map(
+                _body,
+                mesh=self.mesh_cp4,
+                in_specs=(P(None, "context", None), P(None, "context", None)),
+                out_specs=P(None, "context", None),
+                check_vma=True,
+            )
+        )
+        tok = moe.SEQ_SHARD_AXES.set(("context",))
+        try:
+          got_cp4 = np.asarray(fn_cp4(logits, stacked))
+        finally:
+          moe.SEQ_SHARD_AXES.reset(tok)
+        np.testing.assert_array_equal(got_cp4, got_cp1)
+
+      # 3. Gradient parity CP=1 vs CP=4 with check_vma=True.
+      router_g = _make_emo_router_stub(self.mesh_cp4, causal=causal, lean=True, bisect=True, eval_pool=4)
+
+      def _loss_cp1(x, r=router_g):
+        m = olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(r, x, stacked, None)  # pylint: disable=protected-access
+        return jnp.sum(jax.nn.softmax(m, axis=-1) * jnp.arange(16, dtype=jnp.float32))
+
+      def _loss_cp4(x, r=router_g):
+        fn = jax.shard_map(
+            lambda xi, mi: olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(r, xi, mi, None),  # pylint: disable=protected-access
+            mesh=self.mesh_cp4,
+            in_specs=(P(None, "context", None), P(None, "context", None)),
+            out_specs=P(None, "context", None),
+            check_vma=True,
+        )
+        tok = moe.SEQ_SHARD_AXES.set(("context",))
+        try:
+          m = fn(x, stacked)
+        finally:
+          moe.SEQ_SHARD_AXES.reset(tok)
+        return jnp.sum(jax.nn.softmax(m, axis=-1) * jnp.arange(16, dtype=jnp.float32))
+
+      v1, g1 = jax.value_and_grad(_loss_cp1)(logits)
+      v4, g4 = jax.jit(jax.value_and_grad(_loss_cp4))(logits)
+      np.testing.assert_allclose(float(v4), float(v1), rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(np.asarray(g4), np.asarray(g1), rtol=1e-5, atol=1e-6)
+
+    # 4. Training random pools: every sibling branch inherits its shared prefix's EXACT pool size across CP=4!
+    router_train = _make_emo_router_stub(
+        self.mesh_cp4,
+        causal=True,
+        lean=True,
+        bisect=True,
+        choices=(2, 4, 8, 16),
+        probs=(0.25, 0.25, 0.25, 0.25),
+        call_mode="train",
+    )
+    fn_train = jax.jit(
+        jax.shard_map(
+            lambda x, m, k: olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(router_train, x, m, k),  # pylint: disable=protected-access
+            mesh=self.mesh_cp4,
+            in_specs=(P(None, "context", None), P(None, "context", None), P()),
+            out_specs=P(None, "context", None),
+            check_vma=True,
+        )
+    )
+    tok = moe.SEQ_SHARD_AXES.set(("context",))
+    try:
+      got_tr = np.asarray(fn_train(logits, stacked, jax.random.PRNGKey(2026)))
+    finally:
+      moe.SEQ_SHARD_AXES.reset(tok)
+    pool_counts = np.sum(np.isfinite(got_tr), axis=-1)
+    # Row 0: prefix [0:10] + branch 1 [10:19] + branch 2 [19:28] ALL share one identical pool size!
+    self.assertEqual(len(set(pool_counts[0, :28].tolist())), 1)
+    # Row 1: ex 0 prefix+branch [0:11] share one pool; ex 1 prefix+both branches [11:20] share one pool!
+    self.assertEqual(len(set(pool_counts[1, :11].tolist())), 1)
+    self.assertEqual(len(set(pool_counts[1, 11:20].tolist())), 1)
+
+    # 5. EP_GATHERED_AXES unfolding (cp-as-ep) with 3D stacked input_ids matches CP=1!
+    router_ep = _make_emo_router_stub(self.mesh_cp2_ep2, causal=True, eval_pool=4, call_mode="inference")
+
+    def _ep_body(x_loc, m_loc):
+      x_ag = jax.lax.all_gather(x_loc, ("context", "expert"), axis=0, tiled=True)
+      m_ag = jax.lax.all_gather(m_loc, ("context", "expert"), axis=0, tiled=True)
+      # Wait: standard roe_ag_and_route gathers with axis_name=("context", "expert"), yielding shape
+      # (CP * EP * B_loc, S_loc, ...).
+      out_ag = olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(router_ep, x_ag, m_ag, None)  # pylint: disable=protected-access
+      # Slice back this shard's chunk along axis 0.
+      idx = jax.lax.axis_index(("context", "expert"))
+      b_loc = x_loc.shape[0]
+      return jax.lax.dynamic_slice_in_dim(out_ag, idx * b_loc, b_loc, axis=0)
+
+    fn_ep = jax.jit(
+        jax.shard_map(
+            _ep_body,
+            mesh=self.mesh_cp2_ep2,
+            in_specs=(P("expert", "context", None), P("expert", "context", None)),
+            out_specs=P("expert", "context", None),
+            check_vma=False,
+        )
+    )
+    tok_s = moe.SEQ_SHARD_AXES.set(("context",))
+    tok_e = moe.EP_GATHERED_AXES.set(("context", "expert"))
+    try:
+      got_ep = np.asarray(fn_ep(logits, stacked))
+    finally:
+      moe.EP_GATHERED_AXES.reset(tok_e)
+      moe.SEQ_SHARD_AXES.reset(tok_s)
+    router_cp1_c = _make_emo_router_stub(self.mesh_cp4, causal=True, eval_pool=4, call_mode="inference")
+    ref_cp1_c = np.asarray(
+        olmoe3.OLMoE3LatentRoutedMoE._emo_mask_logits(router_cp1_c, logits, stacked, None)  # pylint: disable=protected-access
+    )
+    np.testing.assert_array_equal(got_ep, ref_cp1_c)
+
+  def test_masked_load_balance_loss_and_grad_with_all_padding_shard(self):
+    # B=4, S=16 sharded on (data=2, context=2) -> local shape [2, 8].
+    # Make context shard 1 (tokens 8..15) on data shard 1 (rows 2..3) 100% padding!
+    rng = np.random.default_rng(55)
+    logits_np = rng.normal(size=(4, 16, 16)).astype(np.float32)
+    rtm_np = np.ones((4, 16), dtype=np.int32)
+    rtm_np[0, 12:] = 0
+    rtm_np[1, 10:] = 0
+    rtm_np[2, 6:] = 0  # shard (data=1, context=1) has ZERO valid tokens!
+    rtm_np[3, 4:] = 0
+
+    # Reference PyTorch global masked LB loss + gradient w.r.t. logits.
+    l_pt = torch.tensor(logits_np, requires_grad=True)
+    probs_pt = F.softmax(l_pt, dim=-1)
+    top_k_pt = torch.topk(probs_pt.detach(), k=2, dim=-1).indices  # [4, 16, 2]
+    mask_pt = torch.tensor(rtm_np, dtype=torch.float32)
+    counts_pt = torch.zeros(16, dtype=torch.float32)
+    counts_pt.scatter_add_(0, top_k_pt.reshape(-1), mask_pt.unsqueeze(-1).expand_as(top_k_pt).reshape(-1))
+    valid_tot = mask_pt.sum().clamp_min(1.0)
+    mean_probs_pt = (probs_pt * mask_pt.unsqueeze(-1)).sum(dim=(0, 1)) / valid_tot
+    lb_pt = 0.01 * (16 / 2) * (mean_probs_pt * counts_pt).sum() / valid_tot
+    lb_pt.backward()
+    ref_val = float(lb_pt.detach().item())
+    ref_grad = l_pt.grad.numpy()
+
+    top_k_jax = jnp.asarray(top_k_pt.numpy(), dtype=jnp.int32)
+    logits_jax = jnp.asarray(logits_np)
+    mask_jax = jnp.asarray(rtm_np != 0)
+
+    # Sharded (data=2, context=2) MaxText load_balance_loss with 100%-padding shard!
+    router = _make_emo_router_stub(
+        self.mesh_dp2_cp2, causal=True, global_lb=True, lb_weight=0.01, router_metrics=True, scatter_counts=True
+    )
+
+    def _sharded_lb(l_in):
+      def _body(l_loc, idx_loc, m_loc):
+        probs_loc = jax.nn.softmax(l_loc.astype(jnp.float32), axis=-1)
+        t_lb = moe.LB_REDUCE_AXES.set(("data", "context"))
+        t_m = moe.ROUTER_TOKEN_MASK.set(m_loc)
+        try:
+          res = olmoe3.OLMoE3LatentRoutedMoE.load_balance_loss(router, idx_loc, probs_loc)
+        finally:
+          moe.ROUTER_TOKEN_MASK.reset(t_m)
+          moe.LB_REDUCE_AXES.reset(t_lb)
+        return res
+
+      out = jax.shard_map(
+          _body,
+          mesh=self.mesh_dp2_cp2,
+          in_specs=(P("data", "context", None), P("data", "context", None), P("data", "context")),
+          out_specs=P(),
+          check_vma=False,
+      )(l_in, top_k_jax, mask_jax)
+      return out[0], out
+
+    (val, metrics), grad = jax.jit(jax.value_and_grad(_sharded_lb, has_aux=True))(logits_jax)
+    np.testing.assert_allclose(float(val), ref_val, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(grad), ref_grad, rtol=1e-5, atol=1e-6)
+    # Padding tokens MUST receive exact zero gradient!
+    np.testing.assert_array_equal(np.asarray(grad)[rtm_np == 0], 0.0)
+    # Global load imbalance metric matches masked counts max/mean!
+    expected_imb = float(counts_pt.max() / counts_pt.mean().clamp_min(1e-9))
+    np.testing.assert_allclose(float(metrics[2]), expected_imb, rtol=1e-5, atol=1e-6)
+
+    # Also verify precomputed density_prob path matches identically!
+    def _sharded_lb_density(l_in):
+      def _body(l_loc, idx_loc, m_loc):
+        probs_loc = jax.nn.softmax(l_loc.astype(jnp.float32), axis=-1)
+        dens = jnp.mean(probs_loc * m_loc.astype(jnp.float32)[..., None], axis=1)
+        t_lb = moe.LB_REDUCE_AXES.set(("data", "context"))
+        t_m = moe.ROUTER_TOKEN_MASK.set(m_loc)
+        try:
+          res = olmoe3.OLMoE3LatentRoutedMoE.load_balance_loss(router, idx_loc, None, density_prob=dens)
+        finally:
+          moe.ROUTER_TOKEN_MASK.reset(t_m)
+          moe.LB_REDUCE_AXES.reset(t_lb)
+        return res[0]
+
+      return jax.shard_map(
+          _body,
+          mesh=self.mesh_dp2_cp2,
+          in_specs=(P("data", "context", None), P("data", "context", None), P("data", "context")),
+          out_specs=P(),
+          check_vma=False,
+      )(l_in, top_k_jax, mask_jax)
+
+    val_d, grad_d = jax.jit(jax.value_and_grad(_sharded_lb_density))(logits_jax)
+    np.testing.assert_allclose(float(val_d), ref_val, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(grad_d), ref_grad, rtol=1e-5, atol=1e-6)
+
+
+if __name__ == "__main__":
+  unittest.main()

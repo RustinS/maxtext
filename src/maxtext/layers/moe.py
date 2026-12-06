@@ -97,6 +97,16 @@ EP_GATHERED_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_ep_gather
 # steps only (olmoe3_router_metrics_interval): a model computes them under lax.cond on it. None computes them always.
 ROUTER_IMBALANCE_ON: contextvars.ContextVar = contextvars.ContextVar("moe_router_imbalance_on", default=None)
 
+# Optional [B, S] boolean mask (True = valid non-padding token) set around load_balance_loss when packed
+# OLMoE3 v8 metadata is passed via 3D `input_ids[..., 2]`.
+ROUTER_TOKEN_MASK: contextvars.ContextVar = contextvars.ContextVar("moe_router_token_mask", default=None)
+
+
+def _extract_olmo_router_token_mask(input_ids):
+  if input_ids is not None and hasattr(input_ids, "ndim") and input_ids.ndim == 3 and input_ids.shape[-1] >= 3:
+    return input_ids[..., 2] != 0
+  return None
+
 
 def _emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts):
   """Choose the replicated per-layer key and the mesh axes that distinguish batch rows."""
@@ -2009,13 +2019,17 @@ class RoutedMoE(nnx.Module):
     selected_experts = adc.checkpoint_name(selected_experts, "moe_routing")
     lb_loss = None
     if compute_lb_loss and self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
-      if precomputed_density_prob is not None:
-        lb_loss = self.load_balance_loss(selected_experts, None, density_prob=precomputed_density_prob)
-      else:
-        # Using pre_bias_logits ensures the router bias does not leak into the auxiliary loss gradient
-        probs_logits = pre_bias_logits if pre_bias_logits is not None else gate_logits
-        softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-        lb_loss = self.load_balance_loss(selected_experts, softmax_probs)
+      rtm_token = ROUTER_TOKEN_MASK.set(_extract_olmo_router_token_mask(input_ids))
+      try:
+        if precomputed_density_prob is not None:
+          lb_loss = self.load_balance_loss(selected_experts, None, density_prob=precomputed_density_prob)
+        else:
+          # Using pre_bias_logits ensures the router bias does not leak into the auxiliary loss gradient
+          probs_logits = pre_bias_logits if pre_bias_logits is not None else gate_logits
+          softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
+          lb_loss = self.load_balance_loss(selected_experts, softmax_probs)
+      finally:
+        ROUTER_TOKEN_MASK.reset(rtm_token)
 
     if self.should_update_load_balance():
       if defer_reductions:
@@ -3115,7 +3129,10 @@ class RoutedMoE(nnx.Module):
         pre_bias_logits_pspec = None
 
       if has_input_ids:
-        decoder_tokens_pspec = self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length"))
+        if input_ids is not None and getattr(input_ids, "ndim", 2) == 3:
+          decoder_tokens_pspec = self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length", None))
+        else:
+          decoder_tokens_pspec = self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length"))
       else:
         decoder_tokens_pspec = None
 
@@ -3369,7 +3386,13 @@ class RoutedMoE(nnx.Module):
           # Per-sequence statistic, so gathering it over EP gives the same loss as the full batch.
           probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
           softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-          precomputed_density_prob = _ep_all_gather(jnp.mean(softmax_probs, axis=1))
+          local_rtm = _extract_olmo_router_token_mask(input_ids)
+          if local_rtm is not None:
+            masked_probs = softmax_probs.astype(jnp.float32) * local_rtm.astype(jnp.float32)[..., None]
+            precomputed_density_prob = _ep_all_gather(jnp.mean(masked_probs, axis=1))
+            input_ids = _ep_all_gather(input_ids)
+          else:
+            precomputed_density_prob = _ep_all_gather(jnp.mean(softmax_probs, axis=1))
         logits, pre_bias_logits = None, None
       else:
         # Duplicate routing inputs across all expert shards. Routing evaluates
@@ -4505,7 +4528,11 @@ class RoutedMoE(nnx.Module):
         if self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
           probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
           probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-          lb_loss = self.load_balance_loss(top_k_indices, probs)
+          rtm_token = ROUTER_TOKEN_MASK.set(_extract_olmo_router_token_mask(sharded_input_ids))
+          try:
+            lb_loss = self.load_balance_loss(top_k_indices, probs)
+          finally:
+            ROUTER_TOKEN_MASK.reset(rtm_token)
         chunk = x.shape[1] // num
         shard_sizes = None
         if self.config.moe_a2a_expert_major and self.get_expert_parallelism_size() > 1:
@@ -5357,9 +5384,13 @@ class RoutedMoE(nnx.Module):
         lb_loss = self.megatron_seq_aux_loss(pre_bias_logits if pre_bias_logits is not None else gate_logits)
       else:
         softmax_probs = jax.nn.softmax(gate_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-        lb_loss = (
-            self.load_balance_loss(top_k_indices, softmax_probs) if self.config.load_balance_loss_weight > 0.0 else None
-        )
+        rtm_token = ROUTER_TOKEN_MASK.set(_extract_olmo_router_token_mask(input_ids))
+        try:
+          lb_loss = (
+              self.load_balance_loss(top_k_indices, softmax_probs) if self.config.load_balance_loss_weight > 0.0 else None
+          )
+        finally:
+          ROUTER_TOKEN_MASK.reset(rtm_token)
       # TODO(dipakg-lang, b/521990776): Add sequence-wise balance loss * 0.0001
     else:
       lb_loss = None

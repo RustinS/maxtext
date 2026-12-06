@@ -1620,7 +1620,9 @@ class OLMoE3Attention(nnx.Module):
       model_mode,
       kv_cache=None,
       attention_metadata=None,
+      olmo_v8_meta=None,
   ):
+    ssmax_positions = olmo_v8_meta.get("ssmax_positions") if olmo_v8_meta is not None else None
     return self.attention(
         inputs_q=inputs,
         inputs_kv=inputs,
@@ -1630,6 +1632,7 @@ class OLMoE3Attention(nnx.Module):
         model_mode=model_mode,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
+        ssmax_positions=ssmax_positions,
     )
 
 
@@ -1679,6 +1682,15 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
         per_expert_scale=per_expert_scale,
     )
     return top_k_weights * self.num_experts_per_tok, top_k_indices
+
+  @staticmethod
+  def _unpack_olmo_emo_inputs(input_ids):
+    """Unpack 2D ``segment_ids`` or 3D ``[emo_segment_ids, emo_branch_prefix_end, router_token_mask]``."""
+    if input_ids is None:
+      return None, None, None
+    if input_ids.ndim == 3 and input_ids.shape[-1] >= 3:
+      return input_ids[..., 0], input_ids[..., 1], (input_ids[..., 2] != 0)
+    return input_ids, None, None
 
   def _emo_mask_logits(self, gate_logits, segment_ids, rngs):
     """Masks router logits to each document's expert pool (the EMo router).
@@ -1731,10 +1743,17 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
             gate_logits.reshape(*ep_sizes, local_batch, seq_len, num_experts), perm_logits
         ).reshape(new_batch, new_seq, num_experts)
         if segment_ids is not None:
-          perm_seg = (*non_seq_idx, b_idx, *seq_idx, s_idx)
-          unfolded_segs = jnp.transpose(
-              segment_ids.reshape(*ep_sizes, local_batch, seq_len), perm_seg
-          ).reshape(new_batch, new_seq)
+          if segment_ids.ndim == 3:
+            trailing = segment_ids.shape[-1]
+            perm_seg = (*non_seq_idx, b_idx, *seq_idx, s_idx, s_idx + 1)
+            unfolded_segs = jnp.transpose(
+                segment_ids.reshape(*ep_sizes, local_batch, seq_len, trailing), perm_seg
+            ).reshape(new_batch, new_seq, trailing)
+          else:
+            perm_seg = (*non_seq_idx, b_idx, *seq_idx, s_idx)
+            unfolded_segs = jnp.transpose(
+                segment_ids.reshape(*ep_sizes, local_batch, seq_len), perm_seg
+            ).reshape(new_batch, new_seq)
         else:
           unfolded_segs = None
         remaining_seq_axes = tuple(ax for ax in seq_axes if ax not in gathered_seq_axes)
@@ -1756,6 +1775,7 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
   def _emo_mask_logits_impl(self, gate_logits, segment_ids, rngs, seq_axes=()):
     cfg = self.config
     batch, seq_len, _ = gate_logits.shape
+    segment_ids, branch_prefix_end, token_mask = OLMoE3LatentRoutedMoE._unpack_olmo_emo_inputs(segment_ids)
     if segment_ids is None:
       segment_ids = jnp.zeros((batch, seq_len), dtype=jnp.int32)
     positions = jnp.arange(seq_len)
@@ -1770,6 +1790,8 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
     # Pools only produce a discrete boolean keep mask; stop_gradient avoids saving softmax/cumsum
     # intermediates or emitting backward collectives for cross-CP boundary gathers.
     scores = jax.lax.stop_gradient(jax.nn.softmax(gate_logits.astype(jnp.float32), axis=-1))
+    if token_mask is not None:
+      scores = scores * token_mask.astype(jnp.float32)[..., None]
     csum = jnp.cumsum(scores, axis=1)
     before = jnp.take_along_axis(csum, jnp.maximum(start - 1, 0)[..., None], axis=1)
     csum_before = jnp.where((start == 0)[..., None], 0.0, before)
@@ -1856,6 +1878,57 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
             (end == seq_len - 1)[..., None], suffix_carry[:, None, :], 0.0
         )
 
+    if branch_prefix_end is not None:
+      # Branched EMo (OLMo 3.5 v8): each sibling branch inherits its shared prefix's pool size and
+      # adds the shared prefix's cumulative score totals (at global index `branch_prefix_end`).
+      # Because packed examples are contiguous and disjoint, any CP shard references at most one
+      # cross-shard parent prefix per row, and each shard owns at most one prefix referenced by
+      # later shards (~32 KB all-gather at CP=32, E=256).
+      has_parent = branch_prefix_end >= 0
+      if cp_size == 1:
+        parent_idx = jnp.maximum(branch_prefix_end, 0)
+        parent_scores = jnp.take_along_axis(document_scores, parent_idx[..., None], axis=1)
+        document_scores = jnp.where(has_parent[..., None], document_scores + parent_scores, document_scores)
+        if sample_pools:
+          parent_pool = jnp.take_along_axis(pool, parent_idx, axis=1)
+          pool = jnp.where(has_parent, parent_pool, pool)
+      else:
+        local_start = cp_idx * seq_len
+        local_end = (cp_idx + 1) * seq_len
+        is_local_parent = has_parent & (branch_prefix_end >= local_start) & (branch_prefix_end < local_end)
+        is_cross_parent = has_parent & (branch_prefix_end < local_start)
+
+        local_p = jnp.where(is_local_parent, branch_prefix_end - local_start, 0)
+        local_parent_scores = jnp.take_along_axis(document_scores, local_p[..., None], axis=1)
+        local_parent_pool = jnp.take_along_axis(pool, local_p, axis=1) if sample_pools else None
+
+        req_p = jnp.max(jnp.where(is_cross_parent, branch_prefix_end, -1), axis=1)  # [B]
+        all_req_p = jax.lax.all_gather(req_p, seq_axes, axis=0)  # [CP, B]
+        req_in_me = (all_req_p >= local_start) & (all_req_p < local_end)
+        my_p = jnp.max(jnp.where(req_in_me, all_req_p - local_start, 0), axis=0)  # [B]
+        pub_score = jnp.take_along_axis(document_scores, my_p[:, None, None], axis=1)[:, 0, :]  # [B, E]
+        all_pub_score = jax.lax.all_gather(pub_score, seq_axes, axis=0)  # [CP, B, E]
+
+        req_shard = jnp.maximum(req_p, 0) // seq_len  # [B]
+        cross_parent_score = jnp.take_along_axis(all_pub_score, req_shard[None, :, None], axis=0)[0]  # [B, E]
+
+        parent_scores = jnp.where(
+            is_local_parent[..., None],
+            local_parent_scores,
+            jnp.where(is_cross_parent[..., None], cross_parent_score[:, None, :], 0.0),
+        )
+        document_scores = document_scores + parent_scores
+
+        if sample_pools:
+          pub_pool = jnp.take_along_axis(pool, my_p[:, None], axis=1)[:, 0]  # [B]
+          all_pub_pool = jax.lax.all_gather(pub_pool, seq_axes, axis=0)  # [CP, B]
+          cross_parent_pool = jnp.take_along_axis(all_pub_pool, req_shard[None, :], axis=0)[0]  # [B]
+          pool = jnp.where(
+              is_local_parent,
+              local_parent_pool,
+              jnp.where(is_cross_parent, cross_parent_pool[:, None], pool),
+          )
+
     if cfg.moe_lean_routing:
       keep = OLMoE3LatentRoutedMoE._emo_keep_by_threshold(
           document_scores, pool, bisect=getattr(cfg, "emo_threshold_by_bisection", False)
@@ -1908,18 +1981,39 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
     ``shard_map`` (the same axes it uses for the overflow flag); outside it the
     variable is unset and nothing is reduced.
     """
-    flat_indices = jax.lax.stop_gradient(top_k_indices).reshape(-1)
-    counts = jnp.bincount(flat_indices, length=self.num_experts).astype(jnp.float32)
+    token_mask = moe.ROUTER_TOKEN_MASK.get()
     reduce_axes = moe.LB_REDUCE_AXES.get() if getattr(self.config, "moe_global_load_balancing", False) else None
-    if reduce_axes:
-      counts = jax.lax.pmean(jax.lax.stop_gradient(counts), reduce_axes)
-    tokens = top_k_indices.shape[0] * top_k_indices.shape[1]
-    mean_probs = (
-        density_prob.astype(jnp.float32).mean(axis=0)
-        if density_prob is not None
-        else logits.astype(jnp.float32).mean(axis=(0, 1))
-    )
-    lb = (mean_probs * counts).sum() * self.num_experts / (self.num_experts_per_tok * tokens)
+    flat_indices = jax.lax.stop_gradient(top_k_indices).reshape(-1)
+    if token_mask is not None:
+      mask_f = token_mask.astype(jnp.float32)
+      flat_weights = jnp.broadcast_to(mask_f[..., None], top_k_indices.shape).reshape(-1)
+      counts = jnp.bincount(flat_indices, weights=flat_weights, length=self.num_experts).astype(jnp.float32)
+      local_valid = jnp.sum(mask_f)
+      if reduce_axes:
+        counts = jax.lax.pmean(jax.lax.stop_gradient(counts), reduce_axes)
+        mean_valid = jax.lax.pmean(jax.lax.stop_gradient(local_valid), reduce_axes)
+        n_shards = math.prod(self.mesh.shape[ax] for ax in reduce_axes)
+        denom_valid = jnp.maximum(mean_valid * n_shards, 1.0) / n_shards
+      else:
+        denom_valid = jnp.maximum(local_valid, 1.0)
+      if density_prob is not None:
+        # `density_prob` carries per-sequence `(1/S) * sum_s (probs * mask)`.
+        prob_sum = jnp.sum(density_prob.astype(jnp.float32), axis=0) * top_k_indices.shape[1]
+      else:
+        prob_sum = jnp.sum(logits.astype(jnp.float32) * mask_f[..., None], axis=(0, 1))
+      mean_probs = prob_sum / denom_valid
+      lb = (mean_probs * counts).sum() * self.num_experts / (self.num_experts_per_tok * denom_valid)
+    else:
+      counts = jnp.bincount(flat_indices, length=self.num_experts).astype(jnp.float32)
+      if reduce_axes:
+        counts = jax.lax.pmean(jax.lax.stop_gradient(counts), reduce_axes)
+      tokens = top_k_indices.shape[0] * top_k_indices.shape[1]
+      mean_probs = (
+          density_prob.astype(jnp.float32).mean(axis=0)
+          if density_prob is not None
+          else logits.astype(jnp.float32).mean(axis=(0, 1))
+      )
+      lb = (mean_probs * counts).sum() * self.num_experts / (self.num_experts_per_tok * tokens)
     if reduce_axes:
       lb = jax.lax.pmean(lb, reduce_axes)
     lb = lb * self.config.load_balance_loss_weight
@@ -1955,16 +2049,23 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
     and gathered over the batch axes, so every device holds the whole batch's counts.
     """
     cfg = self.config
+    token_mask = moe.ROUTER_TOKEN_MASK.get()
     if getattr(cfg, "olmoe3_router_metrics_scatter_counts", False):
       # Scatter-add each sequence's routed experts, instead of a [batch, seq, top_k, experts] one-hot mask.
       batch = top_k_indices.shape[0]
+      if token_mask is not None:
+        w = jnp.broadcast_to(token_mask.astype(jnp.float32)[..., None], top_k_indices.shape).reshape(batch, -1)
+      else:
+        w = 1.0
       seq_counts = (
           jnp.zeros((batch, self.num_experts), jnp.float32)
           .at[jnp.arange(batch)[:, None], top_k_indices.reshape(batch, -1)]
-          .add(1.0)
+          .add(w)
       )
     else:
       expert_mask = jax.nn.one_hot(top_k_indices, num_classes=self.num_experts, dtype=jnp.float32)
+      if token_mask is not None:
+        expert_mask = expert_mask * token_mask.astype(jnp.float32)[..., None, None]
       seq_counts = expert_mask.sum(axis=(1, 2))  # [batch, experts]
     if moe.LB_REDUCE_AXES.get() is not None:  # inside the sparse routed MoE's shard_map
       spec = self._logical_to_mesh_axes(("activation_batch", "activation_norm_length", None))
@@ -2169,6 +2270,7 @@ class OLMoE3DecoderLayer(nnx.Module):
       slot: None | int = None,
       kv_cache: None | dict[str, Any] = None,
       attention_metadata: None | dict[str, Any] = None,
+      olmo_v8_meta: None | dict[str, Any] = None,
   ):
     del previous_chunk, slot
     if isinstance(inputs, tuple):
@@ -2189,6 +2291,7 @@ class OLMoE3DecoderLayer(nnx.Module):
           model_mode,
           kv_cache=kv_cache,
           attention_metadata=attention_metadata,
+          olmo_v8_meta=olmo_v8_meta,
       )
     else:
       mixer_out = self.mixer(normed, mixer_segment_ids)
@@ -2212,13 +2315,36 @@ class OLMoE3DecoderLayer(nnx.Module):
       ffn_out = self.shared_ffn(ffn_in, deterministic=deterministic)
       latent_in = self.latent_down(ffn_in) if self.moe_block is not None else None
     if self.moe_block is not None:
-      # input_ids carries the packed segment ids for the EMo document pools.
+      # input_ids carries the packed segment ids for the EMo document pools (2D) or, when
+      # `olmo_v8_meta` is supplied, stacked 3D `[emo_segment_ids, emo_branch_prefix_end, router_token_mask]`.
+      router_token_mask = olmo_v8_meta.get("router_token_mask") if olmo_v8_meta is not None else None
+      if olmo_v8_meta is not None:
+        emo_seg = olmo_v8_meta.get("emo_segment_ids")
+        if emo_seg is None:
+          emo_seg = (
+              decoder_segment_ids
+              if decoder_segment_ids is not None
+              else jnp.zeros(inputs.shape[:2], dtype=jnp.int32)
+          )
+        emo_prefix_end = olmo_v8_meta.get("emo_branch_prefix_end")
+        if emo_prefix_end is None:
+          emo_prefix_end = jnp.full(inputs.shape[:2], -1, dtype=jnp.int32)
+        rtm_i32 = (
+            (router_token_mask != 0).astype(jnp.int32)
+            if router_token_mask is not None
+            else jnp.ones(inputs.shape[:2], dtype=jnp.int32)
+        )
+        moe_input_ids = jnp.stack(
+            [emo_seg.astype(jnp.int32), emo_prefix_end.astype(jnp.int32), rtm_i32], axis=-1
+        )
+      else:
+        moe_input_ids = decoder_segment_ids
       layer_idx_token = moe.EMO_LAYER_INDEX.set(self.layer_idx)
       try:
         routed, load_balance_loss, _ = self.moe_block(
             latent_in,
             gate_inputs=ffn_in,
-            input_ids=decoder_segment_ids,
+            input_ids=moe_input_ids,
             precomputed_gate_logits=precomputed_gate,
         )
       finally:
@@ -2227,7 +2353,12 @@ class OLMoE3DecoderLayer(nnx.Module):
       if has_lb or (self.config.use_multimodal and self.config.model_call_mode != "inference"):
         # Reference auxiliary loss adds a router z-loss: 1e-5 * mean(logsumexp(router logits)^2),
         # which stays active in OLMo-core multimodal stages (e.g. 8K Bridge) even when lb_loss_weight == 0.0.
-        z_loss = jnp.mean(jax.scipy.special.logsumexp(router_logits.astype(jnp.float32), axis=-1) ** 2)
+        lse_sq = jax.scipy.special.logsumexp(router_logits.astype(jnp.float32), axis=-1) ** 2
+        if router_token_mask is not None:
+          rtm_f = (router_token_mask != 0).astype(jnp.float32)
+          z_loss = jnp.sum(lse_sq * rtm_f) / jnp.maximum(jnp.sum(rtm_f), 1.0)
+        else:
+          z_loss = jnp.mean(lse_sq)
         if has_lb:
           if self.config.olmoe3_router_metrics:
             # [lb, load imbalance, global load imbalance] from the routed MoE (see load_balance_loss).
@@ -2384,6 +2515,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       model_mode: str,
       previous_chunk=None,
       slot: None | int = None,
+      olmo_v8_meta: None | dict[str, Any] = None,
   ):
     @jax.custom_vjp
     def _olmoe3_scan_bwd_layer_fence(state_in, x_in):
@@ -2409,7 +2541,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       layer = getattr(self, f"layer_{i}")
       args = (decoder_segment_ids, decoder_positions, deterministic, model_mode, previous_chunk, slot)
       if not self.remat_layers:
-        x, _ = layer(x, *args)
+        x, _ = layer(x, *args, olmo_v8_meta=olmo_v8_meta)
         continue
       graphdef, state = nnx.split(layer)
 
@@ -2417,7 +2549,7 @@ class OLMoE3ScannableBlock(nnx.Module):
         if use_bwd_fence:
           state_in, x_in = _olmoe3_scan_bwd_layer_fence(state_in, x_in)
         merged = nnx.merge(graphdef, state_in)
-        out, _ = merged(x_in, *args)
+        out, _ = merged(x_in, *args, olmo_v8_meta=olmo_v8_meta)
         return out, nnx.state(merged)
 
       # The layers are unrolled here, so CSE must be blocked or XLA merges the

@@ -4245,6 +4245,14 @@ class VisionTower(BaseModel):
           "(pooling/{wq,wk,wv,wo}/kernel and projector/{w1,w2,w3}/kernel), keeping biases and norms at 0.0."
       ),
   )
+  olmo_v8_multimodal_masking: bool = Field(
+      False,
+      description=(
+          "Enable OLMo 3.5 v8 multimodal masking & branching: bidirectional image spans, sibling-branch "
+          "subsegment masking, precomputed ssmax_positions, branched causal EMo, exact in-router "
+          "router_token_mask exclusion, and branched KDA."
+      ),
+  )
   olmo_max_crops_per_seq: int = Field(
       64,
       description="Maximum number of 378x378 image crops per packed sequence for OLMo 3.5 multimodal training.",

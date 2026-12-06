@@ -1680,6 +1680,7 @@ olmo_connector_pool_size: 4
 olmo_connector_pre_norm: false
 olmo_splice_before_embedding_norm: false
 olmo_connector_weight_decay: 0.0
+olmo_v8_multimodal_masking: false
 olmo_max_crops_per_seq: 64
 olmo_max_pooled_patches_per_seq: 0
 olmo_vision_lr_scale: 0.1
