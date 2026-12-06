@@ -1421,6 +1421,42 @@ class Commit5BranchedKdaTest(unittest.TestCase):
     np.testing.assert_array_equal(out_tr["kda_gather_idx"][1], np.full((seq_len + pad_tokens,), seq_len, dtype=np.int32))
     np.testing.assert_array_equal(out_tr["kda_branch_ops"][1], np.zeros(((seq_len + pad_tokens) // chunk_size,), dtype=np.int32))
 
+  def test_v8_midtrain_256k_yaml_parses_with_exact_defaults(self):
+    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+
+    cfg_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "src", "maxtext", "configs", "olmo", "olmo35_small_v8_midtrain_256k.yml"
+    )
+    cfg = pyconfig.initialize(
+        [
+            "",
+            cfg_path,
+            "run_name=v8_cfg_check",
+            "hardware=cpu",
+            "skip_jax_distributed_system=true",
+            "ici_data_parallelism=1",
+            "ici_context_parallelism=1",
+            "ici_expert_parallelism=4",
+            "ici_fsdp_parallelism=1",
+            "per_device_batch_size=1.0",
+            "dataset_type=synthetic",
+        ]
+    )
+    self.assertTrue(cfg.olmo_connector_pre_norm)
+    self.assertTrue(cfg.olmo_splice_before_embedding_norm)
+    self.assertTrue(cfg.olmo_v8_multimodal_masking)
+    self.assertTrue(cfg.olmo_skip_nonfinite_only)
+    self.assertTrue(cfg.emo_resample_per_step)
+    self.assertTrue(cfg.emo_causal_pool)
+    self.assertEqual(cfg.olmo_splash_bidir_offset, 6144)
+    self.assertEqual(cfg.olmo_kda_branch_pad_tokens, 65536)
+    self.assertAlmostEqual(cfg.learning_rate, 1.3e-4, places=9)
+    self.assertAlmostEqual(cfg.olmo_vision_lr_scale, 4.4e-5 / 1.3e-4, places=6)
+    self.assertAlmostEqual(cfg.olmo_connector_lr_scale, 1.0, places=6)
+    self.assertAlmostEqual(cfg.olmo_connector_weight_decay, 0.01, places=6)
+    self.assertFalse(cfg.use_tokamax_splash)
+    self.assertFalse(cfg.use_jax_splash)
+
 
 if __name__ == "__main__":
   unittest.main()
