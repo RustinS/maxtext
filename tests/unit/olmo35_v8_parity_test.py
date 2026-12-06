@@ -1457,6 +1457,43 @@ class Commit5BranchedKdaTest(unittest.TestCase):
     self.assertFalse(cfg.use_tokamax_splash)
     self.assertFalse(cfg.use_jax_splash)
 
+  def test_placeholder_iterator_matches_v8_shaped_batch(self):
+    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+    from maxtext.input_pipeline.synthetic_data_processing import PlaceHolderDataIterator  # pylint: disable=import-outside-toplevel
+    from maxtext.utils import maxtext_utils, sharding  # pylint: disable=import-outside-toplevel
+
+    cfg_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "src", "maxtext", "configs", "olmo", "olmo35_small_v8_midtrain_256k.yml"
+    )
+    cfg = pyconfig.initialize(
+        [
+            "",
+            cfg_path,
+            "run_name=v8_placeholder_check",
+            "hardware=cpu",
+            "skip_jax_distributed_system=true",
+            "ici_data_parallelism=1",
+            "ici_context_parallelism=1",
+            "ici_expert_parallelism=4",
+            "ici_fsdp_parallelism=1",
+            "per_device_batch_size=1.0",
+            "max_target_length=256",
+            "olmo_max_crops_per_seq=4",
+            "olmo_max_pooled_patches_per_seq=64",
+            "olmo_kda_branch_pad_tokens=128",
+            "dataset_type=olmo_mm",
+        ]
+    )
+    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    data_sharding = sharding.get_input_data_sharding(cfg, mesh)
+    shaped = maxtext_utils.get_shaped_batch(cfg, data_sharding)
+    ph = next(PlaceHolderDataIterator.get_place_holder_synthetic_data(cfg))
+    self.assertEqual(set(ph.keys()), set(shaped.keys()))
+    self.assertEqual(set(ph.keys()), set(data_sharding.keys()))
+    for k, spec in shaped.items():
+      self.assertEqual(tuple(ph[k].shape), tuple(spec.shape), f"shape mismatch for {k}")
+      self.assertEqual(jnp.dtype(ph[k].dtype), jnp.dtype(spec.dtype), f"dtype mismatch for {k}")
+
 
 if __name__ == "__main__":
   unittest.main()

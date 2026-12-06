@@ -261,6 +261,23 @@ class PlaceHolderDataIterator:
         batch["loss_weights"] = np.zeros((batch_size, config.max_target_length), dtype=np.float32)
       if ds_type == "olmo_mm":
         batch["router_token_mask"] = np.zeros((batch_size, config.max_target_length), dtype=np.int32)
+        if bool(getattr(config, "olmo_v8_multimodal_masking", False)):
+          seq_len = int(config.max_target_length)
+          batch["image_span_ids"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["subsegment_ids"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["ssmax_positions"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["emo_segment_ids"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["emo_branch_prefix_end"] = np.full((batch_size, seq_len), -1, dtype=np.int32)
+          kda_chunk = max(int(getattr(config, "gdn_chunk_size", 128)), 1)
+          kda_pad = int(getattr(config, "olmo_kda_branch_pad_tokens", 65536))
+          t_kda = seq_len + kda_pad
+          n_kda = t_kda // kda_chunk
+          conv_lags = max(int(getattr(config, "gdn_conv_kernel_dim", 4)) - 1, 1)
+          batch["kda_conv_prev_idx"] = np.full((batch_size, seq_len, conv_lags), seq_len, dtype=np.int32)
+          batch["kda_gather_idx"] = np.full((batch_size, t_kda), seq_len, dtype=np.int32)
+          batch["kda_scatter_idx"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["kda_resets"] = np.zeros((batch_size, t_kda), dtype=np.int32)
+          batch["kda_branch_ops"] = np.zeros((batch_size, n_kda), dtype=np.int32)
 
     def infinite_iterator():
       while True:
