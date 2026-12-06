@@ -437,6 +437,8 @@ class OLMo35VisionEncoder(nnx.Module):
       out = sharding.maybe_shard_with_pspec(
           out, PartitionSpec(batch_axes, cp_axis, None), self.mesh, self.config.shard_mode
       )
+      if bool(getattr(self.config, "olmo_vit_cp_ring_gather", False)):
+        return out
       return sharding.maybe_shard_with_pspec(
           out, PartitionSpec(batch_axes, None, None), self.mesh, self.config.shard_mode
       )
@@ -446,6 +448,114 @@ class OLMo35VisionEncoder(nnx.Module):
           patches, ("activation_batch", None, None, None), self.mesh, self.config.shard_mode, self.config.logical_axis_rules
       )
     return self._encode_crops_maybe_chunked(patches)
+
+
+def _cp_ring_gather(
+    image_features: jax.Array,
+    pooled_patches_idx: jax.Array,
+    *,
+    mesh: Mesh,
+    cp_axis: str,
+    batch_axes: Any,
+) -> jax.Array:
+  """Gathers ``image_features[b, pooled_patches_idx[b, j, k]]`` across CP without AllGathering ``image_features``.
+
+  ``image_features`` is ``[B, N_total, D]`` sharded on ``(batch_axes, cp_axis, None)`` and
+  ``pooled_patches_idx`` is ``[B, N_pooled, pool_size]`` sharded on ``(batch_axes, cp_axis, None)``.
+  Returns ``to_pool`` of shape ``[B, N_pooled, pool_size, D]`` sharded on ``(batch_axes, cp_axis, None, None)``,
+  zeroing any slot with ``pooled_patches_idx < 0``. Uses a ``cp_size - 1``-step ``ppermute`` ring in both
+  forward (gather) and custom-VJP backward (reduce-scatter), matching the ICI volume of AllGather/ReduceScatter
+  while keeping peak per-chip HBM ``O(N_total / CP)`` instead of ``O(N_total)``.
+  """
+  cp_size = mesh.shape[cp_axis]
+  n_total = image_features.shape[1]
+  p_loc = n_total // cp_size
+  feats_spec = PartitionSpec(batch_axes, cp_axis, None)
+  idx_spec = PartitionSpec(batch_axes, cp_axis, None)
+  out_spec = PartitionSpec(batch_axes, cp_axis, None, None)
+  perm = [(i, (i + 1) % cp_size) for i in range(cp_size)]
+
+  @functools.partial(
+      jax.shard_map,
+      mesh=mesh,
+      in_specs=(feats_spec, idx_spec),
+      out_specs=out_spec,
+      check_vma=False,
+  )
+  def _fwd_smap(feats_loc: jax.Array, idx_loc: jax.Array) -> jax.Array:
+    b_loc, local_p, dim = feats_loc.shape
+    n_pooled_loc, pool_size = idx_loc.shape[1], idx_loc.shape[2]
+    m_loc = n_pooled_loc * pool_size
+    valid_flat = (idx_loc >= 0).reshape(b_loc, m_loc)
+    idx_flat = jnp.clip(idx_loc, 0, max(n_total - 1, 0)).reshape(b_loc, m_loc)
+    my_rank = jax.lax.axis_index(cp_axis)
+
+    def _accum(s: jax.Array | int, cur_feats: jax.Array, acc: jax.Array) -> jax.Array:
+      src = (my_rank - s + cp_size) % cp_size
+      start = src * local_p
+      end = start + local_p
+      in_shard = valid_flat & (idx_flat >= start) & (idx_flat < end)
+      rel = jnp.clip(idx_flat - start, 0, max(local_p - 1, 0))
+      gathered = jnp.take_along_axis(cur_feats, rel[..., None], axis=1)
+      return jnp.where(in_shard[..., None], gathered, acc)
+
+    init_acc = jnp.zeros((b_loc, m_loc, dim), dtype=feats_loc.dtype)
+
+    def _loop_body(s: jax.Array, carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+      cur_feats, acc = carry
+      next_feats = jax.lax.ppermute(cur_feats, cp_axis, perm)
+      acc = _accum(s, cur_feats, acc)
+      return next_feats, acc
+
+    cur_feats, acc = jax.lax.fori_loop(0, cp_size - 1, _loop_body, (feats_loc, init_acc))
+    acc = _accum(cp_size - 1, cur_feats, acc)
+    return acc.reshape(b_loc, n_pooled_loc, pool_size, dim)
+
+  @functools.partial(
+      jax.shard_map,
+      mesh=mesh,
+      in_specs=(idx_spec, out_spec),
+      out_specs=feats_spec,
+      check_vma=False,
+  )
+  def _bwd_smap(idx_loc: jax.Array, g_out_loc: jax.Array) -> jax.Array:
+    b_loc, n_pooled_loc, pool_size, dim = g_out_loc.shape
+    m_loc = n_pooled_loc * pool_size
+    valid_flat = (idx_loc >= 0).reshape(b_loc, m_loc)
+    idx_flat = jnp.clip(idx_loc, 0, max(n_total - 1, 0)).reshape(b_loc, m_loc)
+    g_flat = g_out_loc.reshape(b_loc, m_loc, dim)
+    my_rank = jax.lax.axis_index(cp_axis)
+
+    def _scatter_step(s: jax.Array | int, d_cur: jax.Array) -> jax.Array:
+      owner = (my_rank + (cp_size - 1 - s)) % cp_size
+      start = owner * p_loc
+      end = start + p_loc
+      in_shard = valid_flat & (idx_flat >= start) & (idx_flat < end)
+      rel = jnp.where(in_shard, idx_flat - start, p_loc)
+      g_masked = jnp.where(in_shard[..., None], g_flat, jnp.zeros((), dtype=g_flat.dtype))
+      return jax.vmap(lambda buf, ix, gv: buf.at[ix].add(gv, mode="drop"))(d_cur, rel, g_masked)
+
+    init_d = jnp.zeros((b_loc, p_loc, dim), dtype=g_out_loc.dtype)
+
+    def _loop_body(s: jax.Array, d_cur: jax.Array) -> jax.Array:
+      d_cur = _scatter_step(s, d_cur)
+      return jax.lax.ppermute(d_cur, cp_axis, perm)
+
+    d_cur = jax.lax.fori_loop(0, cp_size - 1, _loop_body, init_d)
+    return _scatter_step(cp_size - 1, d_cur)
+
+  @jax.custom_vjp
+  def _fn(feats: jax.Array, idx: jax.Array) -> jax.Array:
+    return _fwd_smap(feats, idx)
+
+  def _fn_fwd(feats: jax.Array, idx: jax.Array):
+    return _fwd_smap(feats, idx), idx
+
+  def _fn_bwd(idx: jax.Array, g_out: jax.Array):
+    return _bwd_smap(idx, g_out), None
+
+  _fn.defvjp(_fn_fwd, _fn_bwd)
+  return _fn(image_features, pooled_patches_idx)
 
 
 def _few_key_attention(
@@ -576,21 +686,12 @@ class OLMo35VisionConnector(nnx.Module):
         rngs=rngs,
     )
 
-  def _forward_connector(
+  def _forward_connector_from_gathered(
       self,
-      image_features: jax.Array,
-      pooled_patches_idx: jax.Array,
+      to_pool: jax.Array,
+      valid: jax.Array,
       act_pspec: PartitionSpec | None = None,
   ) -> jax.Array:
-    b, n_total, dim = image_features.shape
-    n_pooled, pool_size = pooled_patches_idx.shape[1], pooled_patches_idx.shape[2]
-    valid = pooled_patches_idx >= 0
-    safe_idx = jnp.clip(pooled_patches_idx, 0, max(n_total - 1, 0))
-    # Gather strictly within axis 1 (n_total) per batch item so axis 0 (B) stays shard-local.
-    gather_idx = safe_idx.reshape(b, n_pooled * pool_size, 1)
-    if act_pspec is not None and self.mesh is not None:
-      gather_idx = sharding.maybe_shard_with_pspec(gather_idx, act_pspec, self.mesh, self.config.shard_mode)
-    to_pool = jnp.take_along_axis(image_features, gather_idx, axis=1).reshape(b, n_pooled, pool_size, dim)
     if act_pspec is not None and self.mesh is not None:
       pool4_pspec = PartitionSpec(act_pspec[0], act_pspec[1], None, None)
       to_pool = sharding.maybe_shard_with_pspec(to_pool, pool4_pspec, self.mesh, self.config.shard_mode)
@@ -614,6 +715,115 @@ class OLMo35VisionConnector(nnx.Module):
     if act_pspec is not None and self.mesh is not None:
       out = sharding.maybe_shard_with_pspec(out, act_pspec, self.mesh, self.config.shard_mode)
     return out
+
+  def _forward_connector(
+      self,
+      image_features: jax.Array,
+      pooled_patches_idx: jax.Array,
+      act_pspec: PartitionSpec | None = None,
+  ) -> jax.Array:
+    b, n_total, dim = image_features.shape
+    n_pooled, pool_size = pooled_patches_idx.shape[1], pooled_patches_idx.shape[2]
+    valid = pooled_patches_idx >= 0
+    safe_idx = jnp.clip(pooled_patches_idx, 0, max(n_total - 1, 0))
+    # Gather strictly within axis 1 (n_total) per batch item so axis 0 (B) stays shard-local.
+    gather_idx = safe_idx.reshape(b, n_pooled * pool_size, 1)
+    if act_pspec is not None and self.mesh is not None:
+      gather_idx = sharding.maybe_shard_with_pspec(gather_idx, act_pspec, self.mesh, self.config.shard_mode)
+    to_pool = jnp.take_along_axis(image_features, gather_idx, axis=1).reshape(b, n_pooled, pool_size, dim)
+    return self._forward_connector_from_gathered(to_pool, valid, act_pspec=act_pspec)
+
+  def _forward_connector_gathered_maybe_chunked(
+      self,
+      to_pool: jax.Array,
+      valid: jax.Array,
+      *,
+      cp_sharded: bool = False,
+  ) -> jax.Array:
+    """Pools and projects pre-gathered ``to_pool`` ``[B, N_pooled, 4, D]`` with optional CP sharding and scan chunking."""
+    b_dim, n_pooled, pool_size, dim = to_pool.shape
+    chunk = int(getattr(self.config, "olmo_vit_crop_chunk_size", 0))
+    batch_axes = _batch_mesh_spec_entry(self.config, self.mesh)
+    cp_axis = self.config.context_sharding
+    cp_size = self.mesh.shape.get(cp_axis, 1) if (cp_sharded and self.mesh is not None) else 1
+    pooled_per_rank = n_pooled // cp_size if cp_size > 1 else n_pooled
+    remat = bool(getattr(self.config, "olmo_vit_remat_blocks", True))
+
+    chunk_pooled = 0
+    if chunk > 0:
+      for mult in (196, 128, 1):
+        cand = chunk * mult
+        if pooled_per_rank > cand and pooled_per_rank % cand == 0:
+          chunk_pooled = cand
+          break
+
+    if chunk_pooled > 0:
+      n_chunks = pooled_per_rank // chunk_pooled
+      graphdef, state = nnx.split(self)
+      if cp_size > 1:
+        reshaped_tp = to_pool.reshape(b_dim, cp_size, n_chunks, chunk_pooled, pool_size, dim)
+        reshaped_tp = sharding.maybe_shard_with_pspec(
+            reshaped_tp,
+            PartitionSpec(batch_axes, cp_axis, None, None, None, None),
+            self.mesh,
+            self.config.shard_mode,
+        )
+        chunked_tp = jnp.transpose(reshaped_tp, (2, 0, 1, 3, 4, 5))
+
+        reshaped_v = valid.reshape(b_dim, cp_size, n_chunks, chunk_pooled, pool_size)
+        reshaped_v = sharding.maybe_shard_with_pspec(
+            reshaped_v,
+            PartitionSpec(batch_axes, cp_axis, None, None, None),
+            self.mesh,
+            self.config.shard_mode,
+        )
+        chunked_v = jnp.transpose(reshaped_v, (2, 0, 1, 3, 4))
+        flat_pspec = PartitionSpec(batch_axes, cp_axis, None)
+        pool4_pspec = PartitionSpec(batch_axes, cp_axis, None, None)
+
+        def _scan_body_cp(carry, inputs):
+          tp_chunk, v_chunk = inputs
+          mod = nnx.merge(graphdef, carry)
+          tp_flat = tp_chunk.reshape(b_dim, cp_size * chunk_pooled, pool_size, dim)
+          tp_flat = sharding.maybe_shard_with_pspec(tp_flat, pool4_pspec, self.mesh, self.config.shard_mode)
+          v_flat = v_chunk.reshape(b_dim, cp_size * chunk_pooled, pool_size)
+          v_flat = sharding.maybe_shard_with_pspec(v_flat, flat_pspec, self.mesh, self.config.shard_mode)
+          out_flat = mod._forward_connector_from_gathered(tp_flat, v_flat, act_pspec=flat_pspec)  # pylint: disable=protected-access
+          return carry, out_flat.reshape(b_dim, cp_size, chunk_pooled, -1)
+
+        scan_fn_cp = functools.partial(jax.checkpoint, prevent_cse=False)(_scan_body_cp) if remat else _scan_body_cp
+        _, out_chunks = jax.lax.scan(scan_fn_cp, state, (chunked_tp, chunked_v))
+        return jnp.transpose(out_chunks, (1, 2, 0, 3, 4)).reshape(b_dim, n_pooled, -1)
+
+      chunked_tp = jnp.swapaxes(to_pool.reshape(b_dim, n_chunks, chunk_pooled, pool_size, dim), 0, 1)
+      chunked_v = jnp.swapaxes(valid.reshape(b_dim, n_chunks, chunk_pooled, pool_size), 0, 1)
+      flat_pspec = PartitionSpec(batch_axes, None, None) if self.mesh is not None else None
+
+      def _scan_body(carry, inputs):
+        tp_chunk, v_chunk = inputs
+        mod = nnx.merge(graphdef, carry)
+        return carry, mod._forward_connector_from_gathered(tp_chunk, v_chunk, act_pspec=flat_pspec)  # pylint: disable=protected-access
+
+      scan_fn = functools.partial(jax.checkpoint, prevent_cse=False)(_scan_body) if remat else _scan_body
+      _, out_chunks = jax.lax.scan(scan_fn, state, (chunked_tp, chunked_v))
+      return jnp.swapaxes(out_chunks, 0, 1).reshape(b_dim, n_pooled, -1)
+
+    flat_pspec = (
+        PartitionSpec(batch_axes, cp_axis if cp_size > 1 else None, None)
+        if self.mesh is not None
+        else None
+    )
+    if not remat:
+      return self._forward_connector_from_gathered(to_pool, valid, act_pspec=flat_pspec)
+
+    graphdef, state = nnx.split(self)
+
+    @functools.partial(jax.checkpoint, prevent_cse=True)
+    def _remat_connector(st, tp, v):
+      mod = nnx.merge(graphdef, st)
+      return mod._forward_connector_from_gathered(tp, v, act_pspec=flat_pspec)  # pylint: disable=protected-access
+
+    return _remat_connector(state, to_pool, valid)
 
   def _forward_connector_maybe_chunked(
       self,
@@ -722,13 +932,30 @@ class OLMo35VisionConnector(nnx.Module):
     n_pooled = pooled_patches_idx.shape[1]
     if bool(self.config.olmo_vit_cp_shard_crops) and cp_size > 1 and n_pooled % cp_size == 0:
       batch_axes = _batch_mesh_spec_entry(self.config, self.mesh)
-      image_features = sharding.maybe_shard_with_pspec(
-          image_features, PartitionSpec(batch_axes, None, None), self.mesh, self.config.shard_mode
-      )
-      pooled_patches_idx = sharding.maybe_shard_with_pspec(
-          pooled_patches_idx, PartitionSpec(batch_axes, cp_axis, None), self.mesh, self.config.shard_mode
-      )
-      out = self._forward_connector_maybe_chunked(image_features, pooled_patches_idx, cp_sharded=True)
+      if bool(getattr(self.config, "olmo_vit_cp_ring_gather", False)) and n_total > 0 and n_total % cp_size == 0:
+        image_features = sharding.maybe_shard_with_pspec(
+            image_features, PartitionSpec(batch_axes, cp_axis, None), self.mesh, self.config.shard_mode
+        )
+        pooled_patches_idx = sharding.maybe_shard_with_pspec(
+            pooled_patches_idx, PartitionSpec(batch_axes, cp_axis, None), self.mesh, self.config.shard_mode
+        )
+        to_pool = _cp_ring_gather(
+            image_features,
+            pooled_patches_idx,
+            mesh=self.mesh,
+            cp_axis=cp_axis,
+            batch_axes=batch_axes,
+        )
+        valid = pooled_patches_idx >= 0
+        out = self._forward_connector_gathered_maybe_chunked(to_pool, valid, cp_sharded=True)
+      else:
+        image_features = sharding.maybe_shard_with_pspec(
+            image_features, PartitionSpec(batch_axes, None, None), self.mesh, self.config.shard_mode
+        )
+        pooled_patches_idx = sharding.maybe_shard_with_pspec(
+            pooled_patches_idx, PartitionSpec(batch_axes, cp_axis, None), self.mesh, self.config.shard_mode
+        )
+        out = self._forward_connector_maybe_chunked(image_features, pooled_patches_idx, cp_sharded=True)
       out = sharding.maybe_shard_with_pspec(
           out, PartitionSpec(batch_axes, cp_axis, None), self.mesh, self.config.shard_mode
       )

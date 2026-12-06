@@ -1494,6 +1494,149 @@ class Commit5BranchedKdaTest(unittest.TestCase):
       self.assertEqual(tuple(ph[k].shape), tuple(spec.shape), f"shape mismatch for {k}")
       self.assertEqual(jnp.dtype(ph[k].dtype), jnp.dtype(spec.dtype), f"dtype mismatch for {k}")
 
+  def test_cp_ring_gather_exact_fwd_and_bwd_parity(self):
+    rng = np.random.default_rng(2026)
+    for mesh_shape, mesh_axes, batch_axes in [
+        ((4,), ("context",), None),
+        ((2, 2), ("data", "context"), "data"),
+    ]:
+      mesh = Mesh(np.array(jax.devices()[:4]).reshape(mesh_shape), mesh_axes)
+      bsz, n_total, n_pooled, pool_size, dim = 2, 32, 16, 4, 12
+      feats_np = rng.normal(size=(bsz, n_total, dim)).astype(np.float32)
+      # Arbitrary cross-rank indices, deliberate duplicates across ranks, partial -1 groups, and all-(-1) rows.
+      idx_np = rng.integers(-6, n_total, size=(bsz, n_pooled, pool_size), dtype=np.int32)
+      idx_np[idx_np < 0] = -1
+      idx_np[:, 0, :] = [0, n_total - 1, 0, n_total // 2]  # cross-rank + duplicate index 0
+      idx_np[:, -1, :] = -1  # all-(-1) padding row
+      grad_out_np = rng.normal(size=(bsz, n_pooled, pool_size, dim)).astype(np.float32)
+
+      def ref_loss(f):
+        valid = jnp.asarray(idx_np) >= 0
+        safe = jnp.clip(jnp.asarray(idx_np), 0, n_total - 1)
+        tp = jnp.take_along_axis(f, safe.reshape(bsz, -1, 1), axis=1).reshape(bsz, n_pooled, pool_size, dim)
+        tp = jnp.where(valid[..., None], tp, 0.0)
+        return jnp.sum(tp * jnp.asarray(grad_out_np))
+
+      def ring_loss(f, idx):
+        tp = olmoe3_vision._cp_ring_gather(  # pylint: disable=protected-access
+            f, idx, mesh=mesh, cp_axis="context", batch_axes=batch_axes
+        )
+        return jnp.sum(tp * jnp.asarray(grad_out_np))
+
+      f_sharded = jax.device_put(
+          jnp.asarray(feats_np), jax.sharding.NamedSharding(mesh, P(batch_axes, "context", None))
+      )
+      idx_sharded = jax.device_put(
+          jnp.asarray(idx_np), jax.sharding.NamedSharding(mesh, P(batch_axes, "context", None))
+      )
+
+      @jax.jit
+      def run_ring(f, idx):
+        tp = olmoe3_vision._cp_ring_gather(  # pylint: disable=protected-access
+            f, idx, mesh=mesh, cp_axis="context", batch_axes=batch_axes
+        )
+        loss, g_f = jax.value_and_grad(ring_loss, argnums=0)(f, idx)
+        return tp, loss, g_f
+
+      valid_np = idx_np >= 0
+      safe_np = np.clip(idx_np, 0, n_total - 1)
+      ref_tp = np.take_along_axis(
+          feats_np, safe_np.reshape(bsz, -1, 1), axis=1
+      ).reshape(bsz, n_pooled, pool_size, dim)
+      ref_tp = np.where(valid_np[..., None], ref_tp, 0.0)
+      ref_l, ref_gf = jax.value_and_grad(ref_loss)(jnp.asarray(feats_np))
+
+      ring_tp, ring_l, ring_gf = run_ring(f_sharded, idx_sharded)
+      np.testing.assert_allclose(np.asarray(ring_tp), ref_tp, rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(np.asarray(ring_l), np.asarray(ref_l), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.asarray(ring_gf), np.asarray(ref_gf), rtol=1e-5, atol=1e-5)
+
+  def test_vision_encoder_cp_ring_gather_matches_allgather_with_remat(self):
+    from maxtext.common.common_types import VisionEncoderBlockType  # pylint: disable=import-outside-toplevel
+    from maxtext.layers import encoders  # pylint: disable=import-outside-toplevel
+
+    rng = np.random.default_rng(77)
+    for mesh_shape, mesh_axes, logical_rules in [
+        ((4,), ("context",), (("activation_batch", None),)),
+        ((2, 2), ("data", "context"), (("activation_batch", "data"),)),
+    ]:
+      mesh = Mesh(np.array(jax.devices()[:4]).reshape(mesh_shape), mesh_axes)
+      bsz, n_crops, patch_size, img_size, vit_dim, emb_dim = 2, 8, 2, 4, 16, 20
+      n_patches = (img_size // patch_size) ** 2  # 4 patches per crop -> 32 total patches
+      patch_dim = 3 * patch_size * patch_size  # 12
+      n_pooled = 16
+
+      def _make_cfg(ring_gather: bool):
+        return types.SimpleNamespace(
+            vision_encoder_block=VisionEncoderBlockType.OLMO35,
+            vision_projector_type="default",
+            freeze_vision_encoder_params=False,
+            patch_size_for_vit=patch_size,
+            image_size_for_vit=img_size,
+            hidden_size_for_vit=vit_dim,
+            intermediate_size_for_vit=24,
+            num_attention_heads_for_vit=4,
+            num_hidden_layers_for_vit=2,
+            normalization_layer_epsilon=1e-6,
+            olmo_vit_feature_layers=(1, 0),
+            olmo_vit_remat_blocks=True,
+            olmo_vit_crop_chunk_size=1,
+            olmo_vit_cp_shard_crops=True,
+            olmo_vit_cp_ring_gather=ring_gather,
+            olmo_connector_mlp_hidden_size=24,
+            olmo_connector_pool_size=4,
+            olmo_connector_pre_norm=True,
+            olmo_max_pooled_patches_per_seq=n_pooled,
+            context_sharding="context",
+            emb_dim=emb_dim,
+            dtype_mm=jnp.float32,
+            weight_dtype=jnp.float32,
+            matmul_precision="highest",
+            shard_mode=ShardMode.AUTO,
+            logical_axis_rules=logical_rules,
+        )
+
+      ve_ref = encoders.VisionEncoder(_make_cfg(False), mesh, rngs=nnx.Rngs(99))
+      ve_ring = encoders.VisionEncoder(_make_cfg(True), mesh, rngs=nnx.Rngs(99))
+      # Give non-unit pre-norm scales to verify their gradients too.
+      for ve in (ve_ref, ve_ring):
+        conn = getattr(ve, ve.projector_name)
+        conn.input_norm.scale[...] = jnp.linspace(0.7, 1.3, 2 * vit_dim, dtype=jnp.float32)
+        conn.projector_input_norm.scale[...] = jnp.linspace(0.6, 1.4, vit_dim, dtype=jnp.float32)
+
+      imgs_np = rng.normal(size=(bsz, n_crops, n_patches, patch_dim)).astype(np.float32)
+      idx_np = rng.integers(-4, n_crops * n_patches, size=(bsz, n_pooled, 4), dtype=np.int32)
+      idx_np[idx_np < 0] = -1
+      idx_np[:, -2:, :] = -1
+      grad_out_np = rng.normal(size=(bsz, n_pooled, emb_dim)).astype(np.float32)
+
+      def _run(ve):
+        gd, params, rest = nnx.split(ve, nnx.Param, ...)
+
+        @jax.jit
+        def _step(p, r, imgs, masks):
+          def _loss_fn(p_in, x):
+            mod = nnx.merge(gd, p_in, r)
+            out, _ = mod(x, input_masks=masks, deterministic=True)
+            return jnp.sum(out * jnp.asarray(grad_out_np)), out
+
+          (loss, out), (g_p, g_x) = jax.value_and_grad(_loss_fn, argnums=(0, 1), has_aux=True)(p, imgs)
+          return out, loss, g_p, g_x
+
+        return _step(params, rest, jnp.asarray(imgs_np), jnp.asarray(idx_np))
+
+      out_ref, loss_ref, gs_ref, gx_ref = _run(ve_ref)
+      out_ring, loss_ring, gs_ring, gx_ring = _run(ve_ring)
+
+      np.testing.assert_allclose(np.asarray(out_ring), np.asarray(out_ref), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.asarray(loss_ring), np.asarray(loss_ref), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.asarray(gx_ring), np.asarray(gx_ref), rtol=1e-5, atol=1e-5)
+      ref_leaves = jax.tree.leaves(gs_ref)
+      ring_leaves = jax.tree.leaves(gs_ring)
+      self.assertEqual(len(ring_leaves), len(ref_leaves))
+      for a, b in zip(ring_leaves, ref_leaves):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   unittest.main()

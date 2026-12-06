@@ -4212,6 +4212,15 @@ class VisionTower(BaseModel):
       True,
       description="Under Context Parallelism, encode N_crops // CP crops per CP rank and AllGather.",
   )
+  olmo_vit_cp_ring_gather: bool = Field(
+      False,
+      description=(
+          "Under Context Parallelism with olmo_vit_cp_shard_crops=True, keep OLMo35VisionEncoder patch "
+          "features sharded across CP and gather them inside OLMo35VisionConnector via a CP ppermute ring "
+          "(with a matching ring reduce-scatter custom VJP) instead of AllGathering the full "
+          "[B, N_crops*729, 2304] patch feature tensor."
+      ),
+  )
   olmo_image_patch_token_id: int = Field(
       100280,
       description="Token ID of <im_patch> where OLMo 3.5 connector features are added (+=) after embedding_norm.",

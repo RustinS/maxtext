@@ -1674,6 +1674,7 @@ olmo_vit_feature_layers: [24, 18]
 olmo_vit_remat_blocks: true
 olmo_vit_crop_chunk_size: 0
 olmo_vit_cp_shard_crops: true
+olmo_vit_cp_ring_gather: false
 olmo_image_patch_token_id: 100280
 olmo_connector_mlp_hidden_size: 9728
 olmo_connector_pool_size: 4
