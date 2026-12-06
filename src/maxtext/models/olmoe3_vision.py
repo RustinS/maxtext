@@ -146,6 +146,24 @@ class _ViTLayerNorm(nnx.Module):
     return out.astype(self.dtype)
 
 
+class _ViTRMSNorm(nnx.Module):
+  """Bias-free FP32 RMSNorm matching OLMo-core ``RMSNorm(eps=1e-6, bias=False, full_precision=True)``."""
+
+  def __init__(self, dim: int, eps: float, dtype: Any, weight_dtype: Any, *, rngs: nnx.Rngs):
+    del rngs
+    self.dim = dim
+    self.eps = eps
+    self.dtype = dtype
+    self.scale = nnx.Param(jnp.ones((dim,), dtype=weight_dtype))
+
+  def __call__(self, x: jax.Array) -> jax.Array:
+    x_f = x.astype(jnp.float32)
+    mean_sq = jnp.mean(jnp.square(x_f), axis=-1, keepdims=True)
+    normed = x_f * jax.lax.rsqrt(mean_sq + self.eps)
+    out = normed * self.scale[...].astype(jnp.float32)
+    return out.astype(self.dtype)
+
+
 class OLMo35ViTAttention(nnx.Module):
   """Bidirectional multi-head self-attention for SigLIP2 ViT blocks."""
 
@@ -539,7 +557,16 @@ class OLMo35VisionConnector(nnx.Module):
     num_layers_used = len(config.olmo_vit_feature_layers)
     pooling_input_dim = num_layers_used * int(config.hidden_size_for_vit)
     hidden_dim = int(config.olmo_connector_mlp_hidden_size)
+    pre_norm = bool(getattr(config, "olmo_connector_pre_norm", False))
+    self.input_norm = (
+        _ViTRMSNorm(pooling_input_dim, 1e-6, self.dtype, config.weight_dtype, rngs=rngs) if pre_norm else None
+    )
     self.pooling = OLMo35PoolingCrossAttention(config, mesh, pooling_input_dim, rngs=rngs)
+    self.projector_input_norm = (
+        _ViTRMSNorm(int(config.hidden_size_for_vit), 1e-6, self.dtype, config.weight_dtype, rngs=rngs)
+        if pre_norm
+        else None
+    )
     self.projector = OLMo35ConnectorMLP(
         config,
         mesh,
@@ -568,12 +595,19 @@ class OLMo35VisionConnector(nnx.Module):
       pool4_pspec = PartitionSpec(act_pspec[0], act_pspec[1], None, None)
       to_pool = sharding.maybe_shard_with_pspec(to_pool, pool4_pspec, self.mesh, self.config.shard_mode)
     to_pool = jnp.where(valid[..., None], to_pool, jnp.zeros((), dtype=to_pool.dtype))
+    if self.input_norm is not None:
+      # Apply per-patch input_norm inside the chunked connector (mathematically identical to normalizing
+      # image_features before gather since RMSNorm is per-patch and RMSNorm(0) == 0, while avoiding
+      # materializing a second full-batch [B, N_crops*729, 2304] residual in HBM).
+      to_pool = jnp.where(valid[..., None], self.input_norm(to_pool), jnp.zeros((), dtype=to_pool.dtype))
 
     denom = jnp.maximum(jnp.sum(valid.astype(jnp.int32), axis=-1, keepdims=True), 1).astype(to_pool.dtype)
     query = jnp.sum(to_pool, axis=2) / denom
     pooled = self.pooling(query, to_pool, valid)
     if act_pspec is not None and self.mesh is not None:
       pooled = sharding.maybe_shard_with_pspec(pooled, act_pspec, self.mesh, self.config.shard_mode)
+    if self.projector_input_norm is not None:
+      pooled = self.projector_input_norm(pooled)
     projected = self.projector(pooled)
     row_valid = jnp.any(valid, axis=-1, keepdims=True)
     out = jnp.where(row_valid, projected, jnp.zeros((), dtype=projected.dtype))
@@ -791,9 +825,13 @@ def olmo_core_vision_to_maxtext_params(olmo_state: dict[str, Any], num_layers: i
       out[f"{dst}/ffn/{proj}/kernel"] = olmo_state[f"{src}.ffn.{proj}.weight"].T
       out[f"{dst}/ffn/{proj}/bias"] = olmo_state[f"{src}.ffn.{proj}.bias"]
 
+  if "connector.input_norm.weight" in olmo_state:
+    out[f"{con}/input_norm/scale"] = olmo_state["connector.input_norm.weight"]
   for proj in ("wq", "wk", "wv", "wo"):
     out[f"{con}/pooling/{proj}/kernel"] = olmo_state[f"connector.pooling.{proj}.weight"].T
     out[f"{con}/pooling/{proj}/bias"] = olmo_state[f"connector.pooling.{proj}.bias"]
+  if "connector.projector_input_norm.weight" in olmo_state:
+    out[f"{con}/projector_input_norm/scale"] = olmo_state["connector.projector_input_norm.weight"]
   for proj in ("w1", "w2", "w3"):
     out[f"{con}/projector/{proj}/kernel"] = olmo_state[f"connector.projector.{proj}.weight"].T
   return out
@@ -821,9 +859,13 @@ def maxtext_vision_to_olmo_core_params(mt_state: dict[str, Any], num_layers: int
       out[f"{dst}.ffn.{proj}.weight"] = mt_state[f"{src}/ffn/{proj}/kernel"].T
       out[f"{dst}.ffn.{proj}.bias"] = mt_state[f"{src}/ffn/{proj}/bias"]
 
+  if f"{con}/input_norm/scale" in mt_state:
+    out["connector.input_norm.weight"] = mt_state[f"{con}/input_norm/scale"]
   for proj in ("wq", "wk", "wv", "wo"):
     out[f"connector.pooling.{proj}.weight"] = mt_state[f"{con}/pooling/{proj}/kernel"].T
     out[f"connector.pooling.{proj}.bias"] = mt_state[f"{con}/pooling/{proj}/bias"]
+  if f"{con}/projector_input_norm/scale" in mt_state:
+    out["connector.projector_input_norm.weight"] = mt_state[f"{con}/projector_input_norm/scale"]
   for proj in ("w1", "w2", "w3"):
     out[f"connector.projector.{proj}.weight"] = mt_state[f"{con}/projector/{proj}/kernel"].T
   return out

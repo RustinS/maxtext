@@ -3506,6 +3506,13 @@ class Optimizer(BaseModel):
       description="The rolling interval to calculate the mean and standard deviation.",
   )
   skip_step_scaling_factor: float = Field(6.0, description="The scaling factor to determine if a spike occurred.")
+  olmo_skip_nonfinite_only: bool = Field(
+      False,
+      description=(
+          "When True (requires skip_step_on_spikes=True), skip optimizer updates only on non-finite "
+          "loss or grad_norm, disabling the rolling-statistics spike filter."
+      ),
+  )
   gradient_accumulation_steps: PositiveInt = Field(
       1, description="Number of steps to accumulate gradients before updating."
   )
@@ -4216,6 +4223,27 @@ class VisionTower(BaseModel):
   olmo_connector_pool_size: int = Field(
       4,
       description="Patch group pool size in OLMo35VisionConnector (2x2 = 4).",
+  )
+  olmo_connector_pre_norm: bool = Field(
+      False,
+      description=(
+          "Apply bias-free FP32 RMSNorm (eps=1e-6) before pooling (input_norm) and before the "
+          "SwiGLU projector (projector_input_norm) in OLMo35VisionConnector (OLMo-core v8 pre_norm=True)."
+      ),
+  )
+  olmo_splice_before_embedding_norm: bool = Field(
+      False,
+      description=(
+          "Splice OLMo 3.5 projected image features (+=) onto raw unscaled token embeddings BEFORE "
+          "applying sqrt(emb_dim) scaling and embedding_norm (OLMo-core v8 splice_before_embedding_norm=True)."
+      ),
+  )
+  olmo_connector_weight_decay: float = Field(
+      0.0,
+      description=(
+          "AdamW weight decay applied specifically to OLMo35VisionConnector linear kernels "
+          "(pooling/{wq,wk,wv,wo}/kernel and projector/{w1,w2,w3}/kernel), keeping biases and norms at 0.0."
+      ),
   )
   olmo_max_crops_per_seq: int = Field(
       64,

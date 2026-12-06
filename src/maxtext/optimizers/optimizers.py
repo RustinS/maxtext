@@ -63,6 +63,11 @@ def get_adamw_mask(config):
   return _get_path_mask_fn(patterns, match_returns_true=False)
 
 
+def _get_olmo35_connector_wd_mask():
+  """Mask returning True strictly for OLMo35VisionConnector linear kernels (not biases or RMSNorm scales)."""
+  return _get_path_mask_fn([r"OLMo35VisionConnector.*/kernel$"], match_returns_true=True)
+
+
 def _scale_olmo35_vision_updates(
     vis_scale: float, conn_scale: float, emb_scale: float = 1.0
 ) -> optax.GradientTransformation:
@@ -199,7 +204,10 @@ def _set_schedule_counts(inner_state, count):
 
 
 def skip_step_on_spikes(
-    inner_opt: optax.GradientTransformation, interval: int, scaling_factor: float
+    inner_opt: optax.GradientTransformation,
+    interval: int,
+    scaling_factor: float,
+    nonfinite_only: bool = False,
 ) -> optax.GradientTransformationExtraArgs:
   """Wrapper that skips updates when loss or grad_norm spike.
 
@@ -281,10 +289,14 @@ def skip_step_on_spikes(
       is_ok = is_loss_ok
 
     # Only enforce statistical spike skip if we have at least half the interval filled (or 2 elements minimum),
-    # but ALWAYS skip non-finite steps even during warmup.
-    min_history = max(2, interval // 2)
-    is_warmup = count < min_history
-    is_ok = jnp.logical_and(is_finite, jnp.logical_or(is_warmup, is_ok))
+    # unless `nonfinite_only=True` (matches OLMo-core `skip_spike_steps=False, skip_nonfinite_grad_steps=True`).
+    # ALWAYS skip non-finite steps even during warmup.
+    if nonfinite_only:
+      is_ok = is_finite
+    else:
+      min_history = max(2, interval // 2)
+      is_warmup = count < min_history
+      is_ok = jnp.logical_and(is_finite, jnp.logical_or(is_warmup, is_ok))
 
     # Conditionally execute the inner optimizer to prevent momentum poisoning
     def do_update():
@@ -334,6 +346,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
       == "olmo35"
   )
   vis_cos_alpha = float(getattr(config, "olmo_vision_lr_cosine_alpha_f", -1.0))
+  conn_wd = float(getattr(config, "olmo_connector_weight_decay", 0.0)) if is_olmo_mm else 0.0
 
   if getattr(config, "completedp_base_model_name", ""):
     completedp.check_supported(config)
@@ -383,7 +396,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         offset=offset,
         hold_final_lr=hold_final,
     )
-    base_opt = optax.chain(
+    chain_steps = [
         optax.scale_by_adam(
             b1=config.adam_b1,
             b2=config.adam_b2,
@@ -392,20 +405,37 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
             mu_dtype=config.mu_dtype,
         ),
         optax.add_decayed_weights(config.adam_weight_decay, mask=get_adamw_mask(config)),
-        _scale_by_olmo35_group_schedules(learning_rate_schedule, vis_sched, conn_sched, emb_sched),
-    )
+    ]
+    if conn_wd > 0.0:
+      chain_steps.append(optax.add_decayed_weights(conn_wd, mask=_get_olmo35_connector_wd_mask()))
+    chain_steps.append(_scale_by_olmo35_group_schedules(learning_rate_schedule, vis_sched, conn_sched, emb_sched))
+    base_opt = optax.chain(*chain_steps)
   elif config.opt_type == "adamw":
     # Create AdamW Optimizer following Llama2's training details, see https://arxiv.org/pdf/2307.09288.pdf section 2.2
-    base_opt = optax.adamw(
-        learning_rate_schedule,
-        b1=config.adam_b1,
-        b2=config.adam_b2,
-        eps=config.adam_eps,
-        eps_root=config.adam_eps_root,
-        weight_decay=config.adam_weight_decay,
-        mu_dtype=config.mu_dtype,
-        mask=get_adamw_mask(config),
-    )
+    if conn_wd > 0.0:
+      base_opt = optax.chain(
+          optax.scale_by_adam(
+              b1=config.adam_b1,
+              b2=config.adam_b2,
+              eps=config.adam_eps,
+              eps_root=config.adam_eps_root,
+              mu_dtype=config.mu_dtype,
+          ),
+          optax.add_decayed_weights(config.adam_weight_decay, mask=get_adamw_mask(config)),
+          optax.add_decayed_weights(conn_wd, mask=_get_olmo35_connector_wd_mask()),
+          optax.scale_by_learning_rate(learning_rate_schedule),
+      )
+    else:
+      base_opt = optax.adamw(
+          learning_rate_schedule,
+          b1=config.adam_b1,
+          b2=config.adam_b2,
+          eps=config.adam_eps,
+          eps_root=config.adam_eps_root,
+          weight_decay=config.adam_weight_decay,
+          mu_dtype=config.mu_dtype,
+          mask=get_adamw_mask(config),
+      )
   elif config.opt_type == "adam_pax":
     base_opt = adam_pax(
         learning_rate_schedule,
@@ -486,6 +516,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         base_opt,
         interval=config.skip_step_interval,
         scaling_factor=config.skip_step_scaling_factor,
+        nonfinite_only=bool(getattr(config, "olmo_skip_nonfinite_only", False)),
     )
 
   # Parameter freezing: support both whitelist (`trainable_parameters_mask`) and blacklist (`frozen_parameters_mask`,

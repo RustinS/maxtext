@@ -1623,8 +1623,9 @@ class NNXDecoder(nnx.Module):
         else self.embed_tokens(shared_embedding, decoder_input_tokens, model_mode)
     )
 
-    if self.embedding_norm is not None:
-      # OLMoE3: scale by sqrt(d_model), then RMSNorm (reference `embed_scale`).
+    splice_before_emb_norm = bool(getattr(cfg, "olmo_splice_before_embedding_norm", False))
+    if self.embedding_norm is not None and not splice_before_emb_norm:
+      # OLMoE3 (legacy v6): scale by sqrt(d_model), then RMSNorm before multimodal splicing.
       y = self.embedding_norm(y * (cfg.emb_dim**0.5))
 
     # Precomputed embeddings are complete (including any multimodal replacements),
@@ -1721,6 +1722,10 @@ class NNXDecoder(nnx.Module):
           )
         else:
           raise ValueError(f"Unsupported model_name for audio: {cfg.model_name}")
+
+    if self.embedding_norm is not None and splice_before_emb_norm:
+      # OLMoE3 v8: splice projected image features first, then scale by sqrt(d_model) and RMSNorm.
+      y = self.embedding_norm(y * (cfg.emb_dim**0.5))
 
     y = self.dropout(y, deterministic=deterministic)
     y = y.astype(cfg.dtype)

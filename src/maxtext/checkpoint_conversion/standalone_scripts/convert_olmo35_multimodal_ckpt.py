@@ -139,6 +139,9 @@ def vision_and_connector_shapes(
   c_mlp = int(connector_cfg.get("mlp_hidden_size") or (4 * c_emb))
   c_out = int(connector_cfg["output_dim"])
 
+  if bool(connector_cfg.get("pre_norm", False)):
+    shapes["connector.input_norm.weight"] = (c_in,)
+    shapes["connector.projector_input_norm.weight"] = (c_emb,)
   shapes.update({
       "connector.pooling.wq.weight": (c_q, c_in),
       "connector.pooling.wq.bias": (c_q,),
@@ -329,6 +332,8 @@ def _build_default_multimodal_config(
     vision_num_layers: int = 25,
     connector_mlp_hidden_size: int = 9728,
     image_patch_token_id: int = 100280,
+    connector_pre_norm: bool = False,
+    splice_before_embedding_norm: bool = False,
 ) -> Dict[str, Any]:
   vision_dict = {
       "name": "siglip",
@@ -364,6 +369,7 @@ def _build_default_multimodal_config(
       "pooling_attention_mask": True,
       "projector_type": "mlp",
       "mlp_hidden_size": connector_mlp_hidden_size,
+      "pre_norm": bool(connector_pre_norm),
       "initializer_range": 0.02,
       "dtype": "float32",
       "_CLASS_": "olmo_core.nn.vision.connector.VisionConnectorConfig",
@@ -380,6 +386,7 @@ def _build_default_multimodal_config(
           "vision": vision_dict,
           "connector": connector_dict,
           "image_patch_token_id": image_patch_token_id,
+          "splice_before_embedding_norm": bool(splice_before_embedding_norm),
           "vit_layers": [24, 18],
           "sync_vit_crops": True,
           "loss_chunk_size": 4096,
@@ -429,6 +436,7 @@ def build_bridge_vision_and_connector_state(
     hf_cache_dir: Optional[str] = DEFAULT_HF_CACHE_DIR,
     vision_num_layers: int = 25,
     connector_mlp_hidden_size: int = 9728,
+    connector_pre_norm: bool = False,
     seed: int = 6198,
     initializer_range: float = 0.02,
     skip_hf_download_for_test: bool = False,
@@ -465,8 +473,7 @@ def build_bridge_vision_and_connector_state(
         hf_vit.state_dict(), n_blocks=int(vision_num_layers)
     )
 
-  con_cfg = VisionConnectorConfig.from_vision_encoder(
-      vit_cfg,
+  con_kwargs: Dict[str, Any] = dict(
       output_dim=int(d_model),
       num_input_layers=2,
       pooling_type=ImagePoolingType.attention_meanq,
@@ -475,6 +482,9 @@ def build_bridge_vision_and_connector_state(
       mlp_hidden_size=int(connector_mlp_hidden_size),
       initializer_range=float(initializer_range),
   )
+  if connector_pre_norm:
+    con_kwargs["pre_norm"] = True
+  con_cfg = VisionConnectorConfig.from_vision_encoder(vit_cfg, **con_kwargs)
   with torch.random.fork_rng(devices=[]):
     torch.manual_seed(int(seed))
     pt_con = con_cfg.build(init_device="cpu")
@@ -697,6 +707,8 @@ def init_bridge_maxtext_checkpoint(
     hf_cache_dir: Optional[str] = DEFAULT_HF_CACHE_DIR,
     vision_num_layers: int = 25,
     connector_mlp_hidden_size: int = 9728,
+    connector_pre_norm: bool = False,
+    splice_before_embedding_norm: bool = False,
     image_token_ids: Sequence[int] = DEFAULT_IMAGE_TOKEN_IDS,
     seed: int = 6198,
     embedding_init_std: float = 0.02,
@@ -783,6 +795,7 @@ def init_bridge_maxtext_checkpoint(
       hf_cache_dir=hf_cache_dir,
       vision_num_layers=vision_num_layers,
       connector_mlp_hidden_size=connector_mlp_hidden_size,
+      connector_pre_norm=connector_pre_norm,
       seed=seed,
       skip_hf_download_for_test=skip_hf_download_for_test,
   )
@@ -804,6 +817,8 @@ def init_bridge_maxtext_checkpoint(
       vision_num_layers=vision_num_layers,
       connector_mlp_hidden_size=connector_mlp_hidden_size,
       image_patch_token_id=int(image_token_ids[2]) if len(image_token_ids) > 2 else 100280,
+      connector_pre_norm=connector_pre_norm,
+      splice_before_embedding_norm=splice_before_embedding_norm,
   )
   mt_all = mt_lm_params
   mt_all.update(mt_vis_params)
@@ -929,6 +944,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
   parser.add_argument("--hf_cache_dir", default=DEFAULT_HF_CACHE_DIR)
   parser.add_argument("--vision_num_layers", type=int, default=25)
   parser.add_argument("--connector_mlp_hidden_size", type=int, default=9728)
+  parser.add_argument("--connector_pre_norm", type=_parse_bool, default=False)
+  parser.add_argument("--splice_before_embedding_norm", type=_parse_bool, default=False)
   parser.add_argument(
       "--image_token_ids",
       default=",".join(str(i) for i in DEFAULT_IMAGE_TOKEN_IDS),
@@ -970,6 +987,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         hf_cache_dir=args.hf_cache_dir,
         vision_num_layers=args.vision_num_layers,
         connector_mlp_hidden_size=args.connector_mlp_hidden_size,
+        connector_pre_norm=args.connector_pre_norm,
+        splice_before_embedding_norm=args.splice_before_embedding_norm,
         image_token_ids=ids,
         seed=args.seed,
         embedding_init_std=args.embedding_init_std,
