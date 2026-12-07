@@ -557,6 +557,8 @@ def _save_maxtext_and_config(
     use_ocdbt: bool = False,
     use_zarr3: bool = False,
     checkpoint_storage_concurrent_gb: int = 2,
+    chunk_byte_size: Optional[int] = None,
+    per_expert_chunks: bool = False,
 ) -> None:
   from flax.training import train_state  # type: ignore
   from olmo_core.io import normalize_path  # type: ignore
@@ -577,14 +579,39 @@ def _save_maxtext_and_config(
     node[leaf] = arr
   gc.collect()
   validated_path = gcs_utils.mkdir_and_check_permissions(output_path)
+  default_chunk_bytes = (
+      int(chunk_byte_size)
+      if chunk_byte_size is not None
+      else (1024 * 1024 if per_expert_chunks else 256 * 1024 * 1024)
+  )
   ctx = checkpoint_context.build_context(
       use_ocdbt=use_ocdbt,
       use_zarr3=use_zarr3,
-      ocdbt_target_data_file_size_bytes=256 * 1024 * 1024,
+      ocdbt_target_data_file_size_bytes=default_chunk_bytes,
       checkpoint_storage_concurrent_gb=int(checkpoint_storage_concurrent_gb),
       enable_continuous_checkpointing=True,
       partial_load=True,
   )
+  if per_expert_chunks:
+    def _storage_options_creator(key, value):
+      leaf_name = str(getattr(key[-1], "key", key[-1])) if key else ""
+      is_routed_expert = (
+          isinstance(value, np.ndarray)
+          and value.ndim >= 3
+          and leaf_name in ("wi_0", "wi_1", "wo")
+          and any("moe_block" in str(k) for k in key)
+      )
+      if is_routed_expert:
+        one_expert_bytes = int(math.prod(value.shape[1:]) * value.dtype.itemsize)
+        return ocp_v1.options.ArrayOptions.Saving.StorageOptions(
+            chunk_byte_size=one_expert_bytes,
+            shard_axes=(0,),
+        )
+      return ocp_v1.options.ArrayOptions.Saving.StorageOptions(
+          chunk_byte_size=default_chunk_bytes,
+      )
+
+    ctx.array_options.saving.scoped_storage_options_creator = _storage_options_creator
   # Avoid 2x host RAM spike from Orbax NumpyHandler deepcopying multi-GB host arrays on synchronous save.
   ctx.memory.deepcopy_host_arrays = False
   ctx.memory.transfer_concurrent_bytes = int(checkpoint_storage_concurrent_gb) * 10**9
@@ -624,6 +651,8 @@ def convert_olmo_core_to_maxtext(
     validate: bool = True,
     use_ocdbt: bool = False,
     use_zarr3: bool = False,
+    chunk_byte_size: Optional[int] = None,
+    per_expert_chunks: bool = False,
 ) -> Dict[str, Any]:
   """Converts an OLMo-core text or multimodal DCP checkpoint into MaxText Orbax ``<output_path>/0/items``."""
   from olmo_core.nn.maxtext.checkpoint import (  # type: ignore
@@ -681,7 +710,13 @@ def convert_olmo_core_to_maxtext(
   mt_vis_params.clear()
   n_maxtext_leaves = len(mt_all)
   _save_maxtext_and_config(
-      output_path, mt_all, exp_cfg, use_ocdbt=use_ocdbt, use_zarr3=use_zarr3
+      output_path,
+      mt_all,
+      exp_cfg,
+      use_ocdbt=use_ocdbt,
+      use_zarr3=use_zarr3,
+      chunk_byte_size=chunk_byte_size,
+      per_expert_chunks=per_expert_chunks,
   )
   return {
       "mode": "olmo_core_to_maxtext",
@@ -717,6 +752,8 @@ def init_bridge_maxtext_checkpoint(
     validate: bool = True,
     use_ocdbt: bool = False,
     use_zarr3: bool = False,
+    chunk_byte_size: Optional[int] = None,
+    per_expert_chunks: bool = False,
     skip_hf_download_for_test: bool = False,
 ) -> Dict[str, Any]:
   """Initializes a Stage 1 Bridge MaxText checkpoint from an OLMo-core or MaxText text checkpoint."""
@@ -825,7 +862,13 @@ def init_bridge_maxtext_checkpoint(
   mt_vis_params.clear()
   n_maxtext_leaves = len(mt_all)
   _save_maxtext_and_config(
-      output_path, mt_all, mm_exp_cfg, use_ocdbt=use_ocdbt, use_zarr3=use_zarr3
+      output_path,
+      mt_all,
+      mm_exp_cfg,
+      use_ocdbt=use_ocdbt,
+      use_zarr3=use_zarr3,
+      chunk_byte_size=chunk_byte_size,
+      per_expert_chunks=per_expert_chunks,
   )
   return {
       "mode": "bridge_init",
@@ -958,6 +1001,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
   parser.add_argument("--validate", type=_parse_bool, default=True)
   parser.add_argument("--use_ocdbt", type=_parse_bool, default=False)
   parser.add_argument("--use_zarr3", type=_parse_bool, default=False)
+  parser.add_argument(
+      "--chunk_byte_size",
+      type=int,
+      default=None,
+      help="Per-array Zarr/OCDBT target chunk size in bytes (default: 1 MiB if --per_expert_chunks else 256 MiB).",
+  )
+  parser.add_argument(
+      "--per_expert_chunks",
+      type=_parse_bool,
+      default=False,
+      help="Store each routed MoE expert (moe_block/{wi_0,wi_1,wo}) as one chunk per expert on axis 0 for zero over-read on multi-host TPUs.",
+  )
   parser.add_argument("--save_overwrite", type=_parse_bool, default=True)
   args = parser.parse_args(argv)
 
@@ -974,6 +1029,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         validate=args.validate,
         use_ocdbt=args.use_ocdbt,
         use_zarr3=args.use_zarr3,
+        chunk_byte_size=args.chunk_byte_size,
+        per_expert_chunks=args.per_expert_chunks,
     )
   elif args.mode == "bridge_init":
     ids = [int(x.strip()) for x in args.image_token_ids.split(",") if x.strip()]
@@ -997,6 +1054,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         validate=args.validate,
         use_ocdbt=args.use_ocdbt,
         use_zarr3=args.use_zarr3,
+        chunk_byte_size=args.chunk_byte_size,
+        per_expert_chunks=args.per_expert_chunks,
     )
   else:
     if not args.maxtext_items_path:
