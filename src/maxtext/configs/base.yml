@@ -307,8 +307,14 @@ load_balance_loss_weight: 0.0 # weight for the load balance loss
 # EMo document-pool routing (OLMoE3): restrict each document's top-k to a per-document
 # expert pool (size sampled from [min, max] in training, fixed at eval). arxiv 2605.06663
 emo_enabled: false
-# Derive each layer's pool draws from the checkpointed training step and batch shard.
+# Derive each layer's pool draws from the checkpointed training step and batch shard (oe-planning#142).
 emo_resample_per_step: false
+# With emo_resample_per_step: every MoE layer draws the same pool size for a document (the frozen sampler's
+# layer sharing, without its freezing; oe-planning#143). Off: each layer draws its own.
+emo_resample_shared_across_layers: false
+# Debug: log each MoE layer's applied EMo pool sizes per step (shares per choice, kept != pool, a 24-bit
+# fingerprint of the drawn table); needs olmoe3_router_metrics and a positive load_balance_loss_weight.
+emo_pool_probe: false
 emo_min_document_expert_pool: 16
 emo_max_document_expert_pool: 512
 emo_eval_document_expert_pool: 512

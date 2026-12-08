@@ -87,6 +87,12 @@ EMO_BATCH_SHARD_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_emo_b
 # Optional layer index folded into the EMo pool key so unscanned layers sharing one RNG stream
 # still draw independent pool sizes (see allenai/oe-planning#142).
 EMO_LAYER_INDEX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_layer_index", default=None)
+# Model-level root PRNG key set by NNXDecoder when emo_resample_shared_across_layers=True so scanned blocks
+# (where OLMoE3ScannableBlock forks rngs per layer and nnx_scan splits across cycles) share one key across all layers.
+EMO_SHARED_ROOT_KEY: contextvars.ContextVar = contextvars.ContextVar("moe_emo_shared_root_key", default=None)
+# emo_pool_probe: a list the decoder layer sets around its MoE call; the EMo mask appends its pool statistics
+# (olmoe3.emo_pool_probe_width values) and the routed MoE's load_balance_loss carries them out of the shard_map.
+EMO_POOL_PROBE: contextvars.ContextVar = contextvars.ContextVar("moe_emo_pool_probe", default=None)
 
 
 # Mesh axes all-gathered onto axis 0 of gate_logits inside roe_ag_and_route before permute() (e.g. ("context",
@@ -108,24 +114,34 @@ def _extract_olmo_router_token_mask(input_ids):
   return None
 
 
-def _emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts):
-  """Choose the replicated per-layer key and the mesh axes that distinguish batch rows."""
+def _emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts, shared_across_layers=False):
+  """Choose the replicated per-layer (or shared root) key and the mesh axes that distinguish batch rows.
+
+  With ``shared_across_layers`` (``emo_resample_shared_across_layers``), every MoE layer uses one root key
+  (``EMO_SHARED_ROOT_KEY`` when set by the decoder, else ``rngs.params.key[...]``) and folds layer 0 instead of
+  ``EMO_LAYER_INDEX`` so every MoE layer draws the exact same pool size per document (both scanned and unscanned),
+  while still redrawing every update and micro-batch.
+  """
   step = EMO_TRAIN_STEP.get()
   if step is None or rngs is None or forced_routed_experts is not None:
     return rngs, ()
   batch_axes = ()
   if gate_logits_pspec is not None and gate_logits_pspec[0] is not None:
     batch_axes = tuple(ax for ax in mesh_axes_for_dim(gate_logits_pspec[0]) if mesh.shape[ax] > 1)
-  layer_key = rngs.params.key[...]
+  shared_root = EMO_SHARED_ROOT_KEY.get() if shared_across_layers else None
+  layer_key = shared_root if shared_root is not None else rngs.params.key[...]
   # unsafe_rbg combines folds with XOR, so swapping step and shard would reuse a key.
   # rbg keeps the same four seed words and uses XLA generation with ordered Threefry key derivation.
   if layer_key.dtype == jax.random.key_dtype("unsafe_rbg"):
     layer_key = jax.random.wrap_key_data(jax.random.key_data(layer_key), dtype="rbg")
   # Separate pool draws from parameter initialization, which folds its own counter into the layer key.
   pool_key = jax.random.fold_in(layer_key, 0x454D4F)  # "EMO" in ASCII
-  layer_idx = EMO_LAYER_INDEX.get()
-  if layer_idx is not None:
-    pool_key = jax.random.fold_in(pool_key, layer_idx)
+  if shared_across_layers:
+    pool_key = jax.random.fold_in(pool_key, 0)
+  else:
+    layer_idx = EMO_LAYER_INDEX.get()
+    if layer_idx is not None:
+      pool_key = jax.random.fold_in(pool_key, layer_idx)
   # The shard_map accepts a replicated key. NNX counter writes inside it do not reach the model.
   return jax.random.fold_in(pool_key, step), batch_axes
 
@@ -4974,7 +4990,13 @@ class RoutedMoE(nnx.Module):
         else ()
     )
     seq_shard_axes = tuple(ax for ax in raw_seq_axes if self.mesh.shape[ax] > 1)
-    routing_rng, batch_shard_axes = _emo_routing_rng(self.rngs, self.mesh, gate_logits_pspec, forced_routed_experts)
+    routing_rng, batch_shard_axes = _emo_routing_rng(
+        self.rngs,
+        self.mesh,
+        gate_logits_pspec,
+        forced_routed_experts,
+        shared_across_layers=getattr(self.config, "emo_resample_shared_across_layers", False),
+    )
     emo_batch_token = EMO_BATCH_SHARD_AXES.set(batch_shard_axes)
     lb_axes_token = LB_REDUCE_AXES.set(overflow_mesh_axes)
     seq_axes_token = SEQ_SHARD_AXES.set(seq_shard_axes)

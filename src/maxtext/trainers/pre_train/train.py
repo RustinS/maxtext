@@ -62,6 +62,7 @@ from maxtext.utils import elastic_utils
 from maxtext.layers.multi_token_prediction import calculate_mtp_acceptance_rate, calculate_mtp_loss, mtp_acceptance, mtp_losses
 from maxtext.layers.attention_mla import indexer_losses
 from maxtext.layers import moe
+from maxtext.models import olmoe3
 from maxtext.common import checkpointing, profiler
 from maxtext.common.goodput import (
     GoodputEvent,
@@ -122,8 +123,8 @@ def get_first_step(model, state):
 _OLMOE3_ROUTER_Z_LOSS_WEIGHT = 1e-5
 
 
-def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval):
-  """``[(global layer index, [1, 4] row)]`` of the router metrics sown by OLMoE3 layers, sorted by layer.
+def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width=4):
+  """``[(global layer index, [1, width] row)]`` of the router metrics sown by OLMoE3 layers, sorted by layer.
 
   Leaves come back in pytree (key) order, where ``layers_10`` sorts before ``layers_2``, so every row is placed by its
   global layer index, read from its path:
@@ -138,7 +139,7 @@ def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval):
     keys = [str(k.key) if hasattr(k, "key") else str(k.name) for k in path if hasattr(k, "key") or hasattr(k, "name")]
     if not keys or keys[-1] != "olmoe3_router_metrics":
       continue
-    rows = jnp.reshape(val, (-1, 4))
+    rows = jnp.reshape(val, (-1, width))
     block = next((int(k.rsplit("_", 1)[1]) for k in reversed(keys) if re.fullmatch(r"layers_\d+", k)), None)
     sub = next((int(k.rsplit("_", 1)[1]) for k in reversed(keys) if re.fullmatch(r"layer_\d+", k)), None)
     if sub is None:  # unscanned: layers_<i> is the layer
@@ -151,10 +152,11 @@ def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval):
   return sorted(found, key=lambda item: item[0])
 
 
-def _collect_olmoe3_router_metrics(intermediate_outputs, cycle_interval):
-  """``[moe_layers, 4]`` router metrics sown by OLMoE3 layers (lb, router z, load imbalance, global imbalance), one
-  row per MoE layer in layer order (`_olmoe3_router_metric_rows`). Returns None if no layer sowed them."""
-  found = _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval)
+def _collect_olmoe3_router_metrics(intermediate_outputs, cycle_interval, width=4):
+  """``[moe_layers, width]`` router metrics sown by OLMoE3 layers (lb, router z, load imbalance, global imbalance,
+  plus optional emo_pool_probe columns), one row per MoE layer in layer order (`_olmoe3_router_metric_rows`).
+  Returns None if no layer sowed them."""
+  found = _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width)
   if not found:
     return None
   return jnp.concatenate([v for _, v in found], axis=0)
@@ -515,7 +517,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
   router_metrics = None
   masked_instance_fraction = None
   if getattr(config, "olmoe3_router_metrics", False) and is_train:
-    router_metrics = _collect_olmoe3_router_metrics(intermediate_outputs, config.inhomogeneous_layer_cycle_interval)
+    router_metrics = _collect_olmoe3_router_metrics(
+        intermediate_outputs, config.inhomogeneous_layer_cycle_interval, 4 + olmoe3.emo_pool_probe_width(config)
+    )
     # OLMo-core's "masked instances (%)" (a fraction): rows the repetition filter masked out entirely.
     masked_instance_fraction = jnp.mean(jnp.all(data["targets_segmentation"] == 0, axis=-1).astype(jnp.float32))
 
@@ -684,102 +688,102 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if getattr(config, "olmoe3_router_metrics", False) and getattr(config, "olmoe3_router_metrics_interval", 0) > 0:
     router_imbalance_on = state.optimizer.step.get_value() % config.olmoe3_router_metrics_interval == 0
   router_imbalance_token = moe.ROUTER_IMBALANCE_ON.set(router_imbalance_on)
+  # emo_resample_per_step: key EMo pool draws on the optimizer step (restored from checkpoint on resume and
+  # advanced on skipped updates too); gradient accumulation turns it into step * GA + micro-batch.
+  emo_step = None
+  if getattr(config, "emo_resample_per_step", False) and len(config.emo_document_expert_pool_choices) != 1:
+    emo_step = jnp.asarray(state.optimizer.step.get_value(), dtype=jnp.int32)
+  emo_step_token = moe.EMO_TRAIN_STEP.set(emo_step)
 
   # --- Gradient computation ---
-  if config.gradient_accumulation_steps > 1:
-    loss, aux, raw_grads = gradient_accumulation_loss_and_grad(
-        loss_fn,
-        config,
-        loss_model,
-        loss_params,
-        params_shardings,
-        data,
-        loss_rng,
-    )
-    if lineage_adapter is not None and lineage_adapter.is_native(config):
-      # The Lineage model leaves its router state untouched per microbatch; apply
-      # one full-batch routed-bias / expert-permutation update for the step.
-      aux = lineage_adapter.finalize_accumulated_step(loss_model, aux)
-  else:
-    owg_type = variablelib.variable_type_from_name("_overwrite_with_gradient", allow_register=True)
-    custom_param_filter = nnx.Any(owg_type)
-    train_param_type = (
-        getattr(nnx, "LoRAParam", nnx.Param)
-        if getattr(getattr(config, "lora", None), "enable_lora", False)
-        else nnx.Param
-    )
-    nnx.pop(state.model, nnx.Intermediate)
-    model_graphdef, curr_params, custom_params, rest = nnx.split(state.model, train_param_type, custom_param_filter, ...)
-    if config.parameter_memory_host_offload:
-      # Params are kept on host (pinned_host) in in_shardings. Move only Param
-      # variables to device before the forward/backward pass so that all dot_general
-      # operands share the same memory space (XLA on GPU requires this).
-      # Using params_shardings (Param-only) avoids Shardy rank mismatches that
-      # occur when applying PartitionSpec() (rank-0 in SDY) to rank-1 RNG key tensors.
-      device_param_shardings = jax.tree_util.tree_map_with_path(
-          maxtext_utils_nnx.move_memory_to_device,
+  try:
+    if config.gradient_accumulation_steps > 1:
+      loss, aux, raw_grads = gradient_accumulation_loss_and_grad(
+          loss_fn,
+          config,
+          loss_model,
+          loss_params,
           params_shardings,
-          is_leaf=lambda x: isinstance(x, NamedSharding),
+          data,
+          loss_rng,
       )
-      curr_params = jax.device_put(curr_params, device_param_shardings)
-      nnx.update(state.model, curr_params)  # ensure state.model has device params for optimizer update
-    if config.shard_optimizer_over_data:
-      param_sharding_lookup = {}
-      for p, s in jax.tree_util.tree_leaves_with_path(
-          params_shardings, is_leaf=lambda x: isinstance(x, (nnx.Variable, NamedSharding, jax.sharding.Sharding))
-      ):
-        param_sharding_lookup[p] = s.get_value() if isinstance(s, nnx.Variable) else s
-
-      def _maybe_shard_param(path, var):
-        if path in param_sharding_lookup:
-          return sharding.maybe_shard_with_name(var, param_sharding_lookup[path], shard_mode=config.shard_mode)
-        return var
-
-      curr_params = jax.tree_util.tree_map_with_path(
-          _maybe_shard_param,
-          curr_params,
-          is_leaf=lambda x: isinstance(x, nnx.Variable),
+      if lineage_adapter is not None and lineage_adapter.is_native(config):
+        # The Lineage model leaves its router state untouched per microbatch; apply
+        # one full-batch routed-bias / expert-permutation update for the step.
+        aux = lineage_adapter.finalize_accumulated_step(loss_model, aux)
+    else:
+      owg_type = variablelib.variable_type_from_name("_overwrite_with_gradient", allow_register=True)
+      custom_param_filter = nnx.Any(owg_type)
+      train_param_type = (
+          getattr(nnx, "LoRAParam", nnx.Param)
+          if getattr(getattr(config, "lora", None), "enable_lora", False)
+          else nnx.Param
       )
-      nnx.update(state.model, curr_params)
+      nnx.pop(state.model, nnx.Intermediate)
+      model_graphdef, curr_params, custom_params, rest = nnx.split(state.model, train_param_type, custom_param_filter, ...)
+      if config.parameter_memory_host_offload:
+        # Params are kept on host (pinned_host) in in_shardings. Move only Param
+        # variables to device before the forward/backward pass so that all dot_general
+        # operands share the same memory space (XLA on GPU requires this).
+        # Using params_shardings (Param-only) avoids Shardy rank mismatches that
+        # occur when applying PartitionSpec() (rank-0 in SDY) to rank-1 RNG key tensors.
+        device_param_shardings = jax.tree_util.tree_map_with_path(
+            maxtext_utils_nnx.move_memory_to_device,
+            params_shardings,
+            is_leaf=lambda x: isinstance(x, NamedSharding),
+        )
+        curr_params = jax.device_put(curr_params, device_param_shardings)
+        nnx.update(state.model, curr_params)  # ensure state.model has device params for optimizer update
+      if config.shard_optimizer_over_data:
+        param_sharding_lookup = {}
+        for p, s in jax.tree_util.tree_leaves_with_path(
+            params_shardings, is_leaf=lambda x: isinstance(x, (nnx.Variable, NamedSharding, jax.sharding.Sharding))
+        ):
+          param_sharding_lookup[p] = s.get_value() if isinstance(s, nnx.Variable) else s
 
-    static_cotangent = _static_loss_cotangent(config, True)
-    emo_step = None
-    if getattr(config, "emo_resample_per_step", False) and len(config.emo_document_expert_pool_choices) != 1:
-      # NNX advances this counter on skipped optimizer updates too. The checkpoint restores it on resume.
-      emo_step = state.optimizer.step.get_value()
+        def _maybe_shard_param(path, var):
+          if path in param_sharding_lookup:
+            return sharding.maybe_shard_with_name(var, param_sharding_lookup[path], shard_mode=config.shard_mode)
+          return var
 
-    def diff_wrapper(curr_params, custom_params, rest, config, data):
-      if config.cast_params_to_compute_dtype:
-        curr_params = _cast_params_for_compute(curr_params, config.dtype)
-      local_model = nnx.merge(model_graphdef, curr_params, custom_params, rest, copy=True)
-      emo_token = moe.EMO_TRAIN_STEP.set(emo_step)
-      try:
+        curr_params = jax.tree_util.tree_map_with_path(
+            _maybe_shard_param,
+            curr_params,
+            is_leaf=lambda x: isinstance(x, nnx.Variable),
+        )
+        nnx.update(state.model, curr_params)
+
+      static_cotangent = _static_loss_cotangent(config, True)
+
+      def diff_wrapper(curr_params, custom_params, rest, config, data):
+        if config.cast_params_to_compute_dtype:
+          curr_params = _cast_params_for_compute(curr_params, config.dtype)
+        local_model = nnx.merge(model_graphdef, curr_params, custom_params, rest, copy=True)
         loss, aux = loss_fn(local_model, config, data, None, None, is_train=True)
-      finally:
-        moe.EMO_TRAIN_STEP.reset(emo_token)
+        if static_cotangent:
+          # loss_fn returned the unnormalized objective (the token-loss sum, aux losses weighted by the divisor), as
+          # under manual GA; a static power-of-two scale keeps the backward's cotangent exact in bf16.
+          loss = loss * _static_loss_scale(config)
+        # Exclude parameters, custom-gradient state, and intermediates. Custom-
+        # gradient state is updated separately, so stale values must not overwrite
+        # `custom_grads`.
+        non_param_rest = nnx.state(
+            local_model,
+            nnx.Not(nnx.Any(nnx.Param, custom_param_filter, nnx.Intermediate)),
+        )
+        return loss, (aux, non_param_rest)
+
+      grad_func = jax.value_and_grad(diff_wrapper, argnums=(0, 1), has_aux=True)
+      (loss, (aux, non_param_rest)), (raw_grads, custom_grads) = grad_func(curr_params, custom_params, rest, config, data)
+      nnx.update(state.model, nnx.State.merge(custom_grads, non_param_rest))
       if static_cotangent:
-        # loss_fn returned the unnormalized objective (the token-loss sum, aux losses weighted by the divisor), as
-        # under manual GA; a static power-of-two scale keeps the backward's cotangent exact in bf16.
-        loss = loss * _static_loss_scale(config)
-      # Exclude parameters, custom-gradient state, and intermediates. Custom-
-      # gradient state is updated separately, so stale values must not overwrite
-      # `custom_grads`.
-      non_param_rest = nnx.state(
-          local_model,
-          nnx.Not(nnx.Any(nnx.Param, custom_param_filter, nnx.Intermediate)),
-      )
-      return loss, (aux, non_param_rest)
-
-    grad_func = jax.value_and_grad(diff_wrapper, argnums=(0, 1), has_aux=True)
-    (loss, (aux, non_param_rest)), (raw_grads, custom_grads) = grad_func(curr_params, custom_params, rest, config, data)
-    nnx.update(state.model, nnx.State.merge(custom_grads, non_param_rest))
-    if static_cotangent:
-      # Divide by the real loss divisor in f32, after the backward (as gradient_accumulation does after its loop).
-      divisor = jnp.maximum(jnp.asarray(aux["grad_weights"], jnp.float32), 1.0) * _static_loss_scale(config)
-      raw_grads = jax.tree_util.tree_map(lambda g: (g / divisor).astype(g.dtype), raw_grads)
-      loss = loss / divisor
-
-  moe.ROUTER_IMBALANCE_ON.reset(router_imbalance_token)
+        # Divide by the real loss divisor in f32, after the backward (as gradient_accumulation does after its loop).
+        divisor = jnp.maximum(jnp.asarray(aux["grad_weights"], jnp.float32), 1.0) * _static_loss_scale(config)
+        raw_grads = jax.tree_util.tree_map(lambda g: (g / divisor).astype(g.dtype), raw_grads)
+        loss = loss / divisor
+  finally:
+    moe.EMO_TRAIN_STEP.reset(emo_step_token)
+    moe.ROUTER_IMBALANCE_ON.reset(router_imbalance_token)
   raw_grads = jax.tree_util.tree_map(
       lambda x: x.astype(config.grad_dtype) if x.dtype == jnp.float32 else x,
       raw_grads,
@@ -962,6 +966,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if router_metrics is not None:
     lb_weight = config.load_balance_loss_weight
     lb, router_z, imbalance, global_imbalance = (router_metrics[:, i] for i in range(4))
+    emo_probe = router_metrics[:, 4:]  # emo_pool_probe: [layers, choices + 2], or no columns
     # Totals as OLMo-core forms them from the per-block values: max over blocks for load imbalance, sum for the
     # rest (its "global load imbalance" total is the sum of the per-block ratios).
     extra_metrics["learning/load_balancing_loss"] = jnp.sum(lb)
@@ -983,6 +988,11 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       extra_metrics[f"{block}/router_z_loss_unscaled"] = router_z[i] / _OLMOE3_ROUTER_Z_LOSS_WEIGHT
       extra_metrics[f"{block}/load_imbalance"] = imbalance[i]
       extra_metrics[f"{block}/global_load_imbalance"] = global_imbalance[i]
+      if emo_probe.shape[1]:
+        for j, size in enumerate(config.emo_document_expert_pool_choices):
+          extra_metrics[f"{block}/emo_pool_share_{size}"] = emo_probe[i, j]
+        extra_metrics[f"{block}/emo_pool_kept_mismatch"] = emo_probe[i, -2]
+        extra_metrics[f"{block}/emo_pool_fingerprint"] = emo_probe[i, -1]
   scalar_metrics = {
       "learning/loss": loss,
       "learning/lm_loss": lm_loss,

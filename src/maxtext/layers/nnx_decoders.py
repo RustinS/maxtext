@@ -2366,14 +2366,26 @@ class NNXDecoder(nnx.Module):
               )
             # kv_caches list is updated in-place inside _apply_layers_sequentially
           else:
-            y, self.layers, _ = self._apply_layers_sequentially(
-                self.layers,
-                y,
-                *layer_args,
-                length=scan_length,
-                forced_routed_experts_scanned=forced_routed_experts_scanned,
-                **layer_kwargs,
-            )
+            shared_emo_root = None
+            if (
+                self.is_olmoe3
+                and getattr(cfg, "emo_resample_shared_across_layers", False)
+                and getattr(self, "rngs", None) is not None
+                and hasattr(self.rngs, "params")
+            ):
+              shared_emo_root = self.rngs.params.key[...]
+            emo_root_token = moe.EMO_SHARED_ROOT_KEY.set(shared_emo_root)
+            try:
+              y, self.layers, _ = self._apply_layers_sequentially(
+                  self.layers,
+                  y,
+                  *layer_args,
+                  length=scan_length,
+                  forced_routed_experts_scanned=forced_routed_experts_scanned,
+                  **layer_kwargs,
+              )
+            finally:
+              moe.EMO_SHARED_ROOT_KEY.reset(emo_root_token)
       else:
         prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
         dynamic_graph_init = bool(getattr(self, "disable_quant_stats_update", False))
@@ -2633,29 +2645,43 @@ class NNXDecoder(nnx.Module):
     if olmo_v8_meta is not None:
       layer_call_kwargs["olmo_v8_meta"] = olmo_v8_meta
 
-    y, _ = self.layers_0(
-        y,
-        decoder_segment_ids,
-        decoder_positions,
-        deterministic,
-        model_mode,
-        **layer_call_kwargs,
-    )
-
-    num_scanned_cycles = cfg.num_decoder_layers // cfg.inhomogeneous_layer_cycle_interval - 1
-    if num_scanned_cycles > 0:
-      y, self.scanned_blocks, _ = self._apply_layers_sequentially(
-          self.scanned_blocks,
+    # Under scan_layers=True, OLMoE3ScannableBlock forks rngs per layer and nnx_scan splits across cycles.
+    # Expose the decoder's single un-forked root key so emo_resample_shared_across_layers draws identical
+    # document pool sizes across every MoE layer (layers_0 and all scanned_blocks cycles).
+    shared_emo_root = None
+    if (
+        getattr(cfg, "emo_resample_shared_across_layers", False)
+        and getattr(self, "rngs", None) is not None
+        and hasattr(self.rngs, "params")
+    ):
+      shared_emo_root = self.rngs.params.key[...]
+    emo_root_token = moe.EMO_SHARED_ROOT_KEY.set(shared_emo_root)
+    try:
+      y, _ = self.layers_0(
           y,
           decoder_segment_ids,
           decoder_positions,
           deterministic,
           model_mode,
-          length=num_scanned_cycles,
-          metadata_axis_name="scanned_blocks",
-          skip_block_remat=cfg.olmoe3_per_layer_remat,
           **layer_call_kwargs,
       )
+
+      num_scanned_cycles = cfg.num_decoder_layers // cfg.inhomogeneous_layer_cycle_interval - 1
+      if num_scanned_cycles > 0:
+        y, self.scanned_blocks, _ = self._apply_layers_sequentially(
+            self.scanned_blocks,
+            y,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            length=num_scanned_cycles,
+            metadata_axis_name="scanned_blocks",
+            skip_block_remat=cfg.olmoe3_per_layer_remat,
+            **layer_call_kwargs,
+        )
+    finally:
+      moe.EMO_SHARED_ROOT_KEY.reset(emo_root_token)
     return y
 
   def _apply_deepseek4_scanned_blocks(

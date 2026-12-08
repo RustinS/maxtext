@@ -24,6 +24,7 @@ from jax.sharding import NamedSharding
 from flax import nnx
 
 from maxtext.common.common_types import ShardMode
+from maxtext.layers import moe
 from maxtext.layers.moe import load_balance_updates_from_counts
 from maxtext.utils.sharding import maybe_shard_with_name
 
@@ -170,7 +171,20 @@ def gradient_accumulation_loss_and_grad(
   else:
     grad_func = jax.value_and_grad(_scaled_loss_fn, argnums=4, has_aux=True)
 
-  def accumulate_gradient(acc_grad_and_loss, data):
+  # emo_resample_per_step: one EMo pool draw per micro-batch, step * GA + micro-batch (moe.EMO_TRAIN_STEP).
+  emo_step = moe.EMO_TRAIN_STEP.get()
+
+  def accumulate_gradient(acc_grad_and_loss, data_and_index):
+    data, micro_index = data_and_index
+    emo_token = moe.EMO_TRAIN_STEP.set(
+        None if emo_step is None else emo_step * config.gradient_accumulation_steps + micro_index
+    )
+    try:
+      return _accumulate_gradient(acc_grad_and_loss, data)
+    finally:
+      moe.EMO_TRAIN_STEP.reset(emo_token)
+
+  def _accumulate_gradient(acc_grad_and_loss, data):
     ga_params = acc_grad_and_loss["ga_params"]
     if getattr(config, "ga_params_loop_barrier", False):
       # ga_params passes through the carry unchanged, so XLA may treat work on it (FSDP all-gathers, casts) as
@@ -250,8 +264,9 @@ def gradient_accumulation_loss_and_grad(
   if is_nnx:
     init_grad_and_loss["rest_state"] = rest  # pyrefly: ignore[unbound-name]
 
+  micro_indices = jnp.arange(config.gradient_accumulation_steps, dtype=jnp.int32)
   grad_and_loss, aux = jax.lax.scan(
-      accumulate_gradient, init_grad_and_loss, data, length=config.gradient_accumulation_steps
+      accumulate_gradient, init_grad_and_loss, (data, micro_indices), length=config.gradient_accumulation_steps
   )
   has_weights = grad_and_loss["total_weights"] > 0
   denominator = jnp.maximum(grad_and_loss["total_weights"], 1)

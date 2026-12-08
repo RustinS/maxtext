@@ -1387,7 +1387,16 @@ class MoEGeneral(BaseModel):
   )
   emo_resample_per_step: bool = Field(
       False,
-      description="Derive OLMoE3 EMo pool draws from the training step, layer, and batch shard.",
+      description="Derive OLMoE3 EMo pool draws from the training step, micro-batch, layer, and batch shard (oe-planning#142).",
+  )
+  emo_resample_shared_across_layers: bool = Field(
+      False,
+      description="With emo_resample_per_step, draw one EMo pool size per document shared by every MoE layer (oe-planning#143).",
+  )
+  emo_pool_probe: bool = Field(
+      False,
+      description="Debug: log each MoE layer's applied EMo pool sizes per step (learning/block_XX/emo_pool_*); needs"
+      " olmoe3_router_metrics and a positive load_balance_loss_weight.",
   )
   emo_min_document_expert_pool: int = Field(
       16, description="Smallest EMo training pool size (must be >= num_experts_per_tok)."
@@ -6508,11 +6517,12 @@ class MaxTextConfig(
         or not self.sparse_matmul
         or self.use_ring_of_experts
         or self.te_moe_block
-        or self.gradient_accumulation_steps != 1
         or self.using_pipeline_parallelism
         or self.enable_diloco
     ):
-      raise ValueError("emo_resample_per_step requires OLMoE3 EMo with sparse all-to-all routing and one batch per step.")
+      raise ValueError("emo_resample_per_step requires OLMoE3 EMo with sparse all-to-all routing.")
+    if self.emo_resample_shared_across_layers and not self.emo_resample_per_step:
+      raise ValueError("emo_resample_shared_across_layers requires emo_resample_per_step=True.")
     self.validate_num_moe_emb_chunks()
     self.validate_moe_quantize_token_all_gather()
     self.validate_moe_topk_before_ep_all_gather()
