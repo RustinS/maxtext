@@ -80,10 +80,20 @@ def _detect_resumed_step(config) -> int:
   path = epath.Path(ckpt_dir)
   if not path.exists() or not path.is_dir():
     return 0
-  steps = [int(p.name) for p in path.iterdir() if p.name.isdigit()]
+  step_dirs = sorted(
+      ((int(p.name), p) for p in path.iterdir() if p.name.isdigit() and p.is_dir()),
+      reverse=True,
+  )
   # MaxText names checkpoint directories by 0-indexed completed step (actual_step = optimizer.step - 1),
-  # so directory S means S + 1 batches (0..S) were already consumed and resume starts at step S + 1.
-  return max(steps) + 1 if steps else 0
+  # so committed directory S means S + 1 batches (0..S) were already consumed and resume starts at S + 1.
+  # Walk newest-first and skip uncommitted/failed Orbax saves (which have _CHECKPOINT_METADATA or items/
+  # without commit_success.txt) so the dataloader stays aligned with Orbax CheckpointManager.latest_step().
+  for step, p in step_dirs:
+    if (p / "commit_success.txt").exists() or (p / "items" / "commit_success.txt").exists():
+      return step + 1
+    if not ((p / "_CHECKPOINT_METADATA").exists() or (p / "items").exists()):
+      return step + 1
+  return 0
 
 
 def _make_loader_for_host(

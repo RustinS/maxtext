@@ -207,6 +207,31 @@ class LoaderResumeViaInitialStepTest(unittest.TestCase):
       os.makedirs(os.path.join(d, "2"))
       self.assertEqual(_detect_resumed_step(cfg), 3)
 
+  def test_detect_resumed_step_skips_uncommitted_orbax_checkpoint_dir(self):
+    """Uncommitted Orbax dirs (missing commit_success.txt) must not advance the dataloader."""
+
+    class _Cfg:
+      enable_checkpointing = True
+      checkpoint_dir = ""
+
+    with tempfile.TemporaryDirectory() as d:
+      cfg = _Cfg()
+      cfg.checkpoint_dir = d
+      # Committed checkpoint at step 7000
+      s7000 = os.path.join(d, "7000")
+      os.makedirs(os.path.join(s7000, "items"))
+      open(os.path.join(s7000, "_CHECKPOINT_METADATA"), "w").close()
+      open(os.path.join(s7000, "commit_success.txt"), "w").close()
+      self.assertEqual(_detect_resumed_step(cfg), 7001)
+      # Uncommitted/timed-out save at step 7125 (no commit_success.txt)
+      s7125 = os.path.join(d, "7125")
+      os.makedirs(os.path.join(s7125, "items"))
+      open(os.path.join(s7125, "_CHECKPOINT_METADATA"), "w").close()
+      self.assertEqual(_detect_resumed_step(cfg), 7001)
+      # Once 7125 commits, resume advances to 7126
+      open(os.path.join(s7125, "commit_success.txt"), "w").close()
+      self.assertEqual(_detect_resumed_step(cfg), 7126)
+
 
 class LoaderShardingResumeTest(unittest.TestCase):
   """Regression tests for multi-host sharding (``shard_count > 1``).
