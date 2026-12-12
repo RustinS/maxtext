@@ -104,8 +104,14 @@ def get_input_data_sharding(config, mesh, rules=None):
         kda_2d_sharding = create_sharding(mesh, batch_axes + [None], rules=rules)
         kda_3d_sharding = create_sharding(mesh, batch_axes + [None, None], rules=rules)
         shardings["kda_conv_prev_idx"] = kda_3d_sharding
+        shardings["kda_conv_linear_mask"] = kda_2d_sharding
+        shardings["kda_conv_jump_dst"] = kda_2d_sharding
+        shardings["kda_conv_jump_src"] = kda_2d_sharding
+        shardings["kda_conv_jump_tap"] = kda_2d_sharding
         shardings["kda_gather_idx"] = kda_2d_sharding
         shardings["kda_scatter_idx"] = kda_2d_sharding
+        shardings["kda_chunk_src_start"] = kda_2d_sharding
+        shardings["kda_chunk_valid_len"] = kda_2d_sharding
         shardings["kda_resets"] = kda_2d_sharding
         shardings["kda_branch_ops"] = kda_2d_sharding
     return shardings

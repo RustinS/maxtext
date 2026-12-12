@@ -4278,6 +4278,16 @@ class VisionTower(BaseModel):
           "bidirectional image spans are active. Must be >= max contiguous image span length."
       ),
   )
+  olmo_fa_local_cp_load_balance: bool = Field(
+      False,
+      description=(
+          "Enable FA-local mirror-pair CP load balancing inside TPU Splash Attention when global "
+          "context_parallel_load_balance=False (e.g., hybrid KDA+FA models). Swaps only the second half of "
+          "each CP shard's Q (and Q mask IDs) with mirror rank (cp_size - 1 - r) before Splash Attention and "
+          "swaps the output half back afterward, achieving 1.00x causal-triangle load balance with zero math "
+          "change and without reordering K/V or KDA layers."
+      ),
+  )
   olmo_kda_branch_pad_tokens: int = Field(
       65536,
       description=(

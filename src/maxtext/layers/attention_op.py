@@ -2192,6 +2192,8 @@ class AttentionOp(nnx.Module):
         )
       return sa_config
 
+    use_fa_local_cp_lb = False
+    fa_local_cp_axis = None
     if use_tokamax_ring or use_usp:
       sa_config, splash_kernel, segment_axis_names_splash_kernel = (
           tokamax_ring_attention.make_sharded_ring_attention_kernel(
@@ -2240,6 +2242,36 @@ class AttentionOp(nnx.Module):
 
       mask_module = tokamax_splash_mask if self.config.use_tokamax_splash else splash_attention_mask
       use_load_balanced_cp = cp_size > 1 and load_balanced_context_parallel
+      q_seq_mesh_axes = self._logical_to_mesh_axes((Q_LENGTH,))[0] if self.mesh is not None else None
+      if isinstance(q_seq_mesh_axes, str):
+        q_seq_mesh_axes = (q_seq_mesh_axes,)
+      active_q_cp_axes = tuple(
+          ax
+          for ax in (q_seq_mesh_axes or ())
+          if ax is not None and ax != self.config.ulysses_context_sharding and self.mesh.shape.get(ax, 1) > 1
+      )
+      fa_local_cp_axis = active_q_cp_axes[0] if len(active_q_cp_axes) == 1 else None
+      max_splash_bq = max(
+          b
+          for b in (
+              getattr(sa_config, "block_q", None),
+              getattr(sa_config, "block_q_dkv", None),
+              getattr(sa_config, "block_q_dq", None),
+          )
+          if b is not None
+      )
+      use_fa_local_cp_lb = (
+          bool(getattr(self.config, "olmo_fa_local_cp_load_balance", False))
+          and cp_size > 1
+          and cp_size % 2 == 0
+          and fa_local_cp_axis is not None
+          and not use_load_balanced_cp
+          and not self.config.use_tokamax_splash
+          and not self.config.use_jax_splash
+          and self.attention_type == AttentionType.GLOBAL
+          and (query.shape[2] // cp_size) % 2 == 0
+          and (query.shape[2] // (2 * cp_size)) % max_splash_bq == 0
+      )
       if self.attention_type == AttentionType.FULL:
         mask = mask_module.FullMask(mask_shape)
       elif self.attention_type == AttentionType.COMPRESSED:
@@ -2279,9 +2311,15 @@ class AttentionOp(nnx.Module):
       else:
         if has_v8_mask and image_span_ids is not None:
           bidir_offset = min(int(getattr(self.config, "olmo_splash_bidir_offset", 6144)), max(mask_shape[1] - 2, 0))
-          mask = mask_module.CausalMask(shape=mask_shape, offset=bidir_offset)
+          if use_fa_local_cp_lb:
+            mask = MirrorSwapCausalMask(shape=mask_shape, offset=bidir_offset, cp_size=cp_size)
+          else:
+            mask = mask_module.CausalMask(shape=mask_shape, offset=bidir_offset)
         else:
-          mask = mask_module.CausalMask(shape=mask_shape)
+          if use_fa_local_cp_lb:
+            mask = MirrorSwapCausalMask(shape=mask_shape, offset=0, cp_size=cp_size)
+          else:
+            mask = mask_module.CausalMask(shape=mask_shape)
 
       if use_load_balanced_cp and self.attention_type not in (
           AttentionType.FULL,
@@ -2692,6 +2730,15 @@ class AttentionOp(nnx.Module):
           # (e.g., max_logits) required for QK-Clip. Use tokamax splash attention if max logit recording is needed.
           raise NotImplementedError("record_max_logits not supported for jax_splash")
       else:
+        if use_fa_local_cp_lb:
+          query = _mirror_swap_second_half(query, 2, cp_size, fa_local_cp_axis)
+          decoder_segment_ids_q = _mirror_swap_second_half(decoder_segment_ids_q, 1, cp_size, fa_local_cp_axis)
+          image_span_ids_q = _mirror_swap_second_half(image_span_ids_q, 1, cp_size, fa_local_cp_axis)
+          subsegment_ids_q = _mirror_swap_second_half(subsegment_ids_q, 1, cp_size, fa_local_cp_axis)
+          if not has_v8_mask and decoder_segment_ids_q is not None:
+            decoder_segment_ids_tuple = splash_attention_kernel.SegmentIds(
+                decoder_segment_ids_q, decoder_segment_ids_kv
+            )
         if has_v8_mask:
           v8_seg_tuple = (
               maxtext_splash_kernel.SegmentIds(decoder_segment_ids_q, decoder_segment_ids_kv)
@@ -2711,6 +2758,8 @@ class AttentionOp(nnx.Module):
           attention_output = jax.vmap(splash_kernel, in_axes=(0, 0, 0, 0, None))(
               query, key, value, decoder_segment_ids_tuple, sinks
           )
+        if use_fa_local_cp_lb:
+          attention_output = _mirror_swap_second_half(attention_output, 2, cp_size, fa_local_cp_axis)
         if record_max_logits:
           raise NotImplementedError("record_max_logits not supported for legacy splash")
 
@@ -3540,6 +3589,71 @@ class LoadBalancedCausalMask(splash_attention_mask._ComputableMask):
     if not isinstance(other, type(self)):
       return NotImplemented
 
+    return self.shape == other.shape and self.offset == other.offset and np.array_equal(self.q_sequence, other.q_sequence)
+
+  def __hash__(self):
+    return hash(
+        (
+            type(self),
+            self.shape,
+            self.offset,
+            self.q_sequence.tobytes() if self.q_sequence is not None else None,
+        )
+    )
+
+
+def _mirror_swap_second_half(
+    tensor: jax.Array | None,
+    axis: int,
+    cp_size: int,
+    axis_name: str,
+) -> jax.Array | None:
+  """Swaps the second half of `tensor` along `axis` with mirror CP rank `cp_size - 1 - r` (self-inverse)."""
+  if tensor is None:
+    return None
+  n = tensor.shape[axis]
+  half = n // 2
+  first = jax.lax.slice_in_dim(tensor, 0, half, axis=axis)
+  second = jax.lax.slice_in_dim(tensor, half, n, axis=axis)
+  perm = [(i, cp_size - 1 - i) for i in range(cp_size)]
+  second = jax.lax.ppermute(second, axis_name=axis_name, perm=perm)
+  return jnp.concatenate([first, second], axis=axis)
+
+
+class MirrorSwapCausalMask(splash_attention_mask._ComputableMask):
+  """Causal mask (with optional upper-diagonal offset) for FA-local mirror-pair CP load balance."""
+
+  offset: int
+  shape: tuple[int, int]
+  cp_size: int
+
+  def __init__(
+      self,
+      shape: tuple[int, int],
+      offset: int = 0,
+      shard_count: int = 1,
+      cp_size: int = 4,
+  ):
+    self.offset = offset
+    self.cp_size = cp_size
+
+    def causal_mask_function(q_ids, kv_ids):
+      if self.offset == 0:
+        return q_ids >= kv_ids
+      return q_ids + self.offset >= kv_ids
+
+    super().__init__(
+        shape=shape,
+        mask_function=causal_mask_function,
+        shard_count=shard_count,
+    )
+    arr = np.arange(shape[0], dtype=np.int32).reshape(cp_size, 2, -1)
+    arr[:, 1, :] = arr[::-1, 1, :]
+    self.q_sequence = arr.reshape(-1)
+
+  def __eq__(self, other: object):
+    if not isinstance(other, type(self)):
+      return NotImplemented
     return self.shape == other.shape and self.offset == other.offset and np.array_equal(self.q_sequence, other.q_sequence)
 
   def __hash__(self):

@@ -1689,6 +1689,7 @@ olmo_splice_before_embedding_norm: false
 olmo_connector_weight_decay: 0.0
 olmo_v8_multimodal_masking: false
 olmo_splash_bidir_offset: 6144
+olmo_fa_local_cp_load_balance: false
 olmo_kda_branch_pad_tokens: 65536
 olmo_max_crops_per_seq: 64
 olmo_max_pooled_patches_per_seq: 0

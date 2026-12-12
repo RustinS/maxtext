@@ -517,10 +517,17 @@ _V8_MASKING_KEYS = (
     "emo_segment_ids",
     "emo_branch_prefix_end",
 )
+_KDA_MAX_CONV_JUMPS = 2048
 _KDA_BRANCH_KEYS = (
     "kda_conv_prev_idx",
+    "kda_conv_linear_mask",
+    "kda_conv_jump_dst",
+    "kda_conv_jump_src",
+    "kda_conv_jump_tap",
     "kda_gather_idx",
     "kda_scatter_idx",
+    "kda_chunk_src_start",
+    "kda_chunk_valid_len",
     "kda_resets",
     "kda_branch_ops",
 )
@@ -815,10 +822,57 @@ def build_kda_branch_plan_np(
     if cursors[b] < t_kda:
       resets[b, cursors[b]] = 1
 
+  # Build compact sparse conv representation (`kda_conv_linear_mask` + `[B, M]` branch-jump lists)
+  # and chunk-DMA metadata (`kda_chunk_src_start`, `kda_chunk_valid_len`) for fast TPU execution.
+  max_jumps = _KDA_MAX_CONV_JUMPS
+  conv_linear_mask = np.zeros((bsz, seq_len), dtype=np.int32)
+  conv_jump_dst = np.full((bsz, max_jumps), seq_len, dtype=np.int32)
+  conv_jump_src = np.full((bsz, max_jumps), seq_len, dtype=np.int32)
+  conv_jump_tap = np.zeros((bsz, max_jumps), dtype=np.int32)
+  pos_arange = np.arange(seq_len, dtype=np.int32)
+  for tap in range(lags):
+    lag = lags - tap
+    expected = np.where(pos_arange - lag >= 0, pos_arange - lag, seq_len).astype(np.int32)
+    cur_tap = conv_prev_idx[:, :, tap]
+    is_linear = (cur_tap == expected) & (cur_tap < seq_len)
+    conv_linear_mask |= is_linear.astype(np.int32) << tap
+  for b in range(bsz):
+    j_cur = 0
+    for tap in range(lags):
+      lag = lags - tap
+      expected = np.where(pos_arange - lag >= 0, pos_arange - lag, seq_len).astype(np.int32)
+      cur_tap = conv_prev_idx[b, :, tap]
+      jump_pos = np.flatnonzero((cur_tap != expected) & (cur_tap < seq_len))
+      n_jp = int(jump_pos.size)
+      if n_jp > 0:
+        if j_cur + n_jp > max_jumps:
+          raise ValueError(
+              f"Branched KDA conv jumps overflowed _KDA_MAX_CONV_JUMPS={max_jumps} on row {b} "
+              f"(needed {j_cur + n_jp})."
+          )
+        conv_jump_dst[b, j_cur : j_cur + n_jp] = jump_pos.astype(np.int32)
+        conv_jump_src[b, j_cur : j_cur + n_jp] = cur_tap[jump_pos].astype(np.int32)
+        conv_jump_tap[b, j_cur : j_cur + n_jp] = tap
+        j_cur += n_jp
+
+  chunk_src_start = np.zeros((bsz, n_kda), dtype=np.int32)
+  chunk_valid_len = np.zeros((bsz, n_kda), dtype=np.int32)
+  g_chunks = gather_idx.reshape(bsz, n_kda, c)
+  valid_mask = g_chunks < seq_len
+  chunk_valid_len[:, :] = valid_mask.sum(axis=-1, dtype=np.int32)
+  has_any = chunk_valid_len > 0
+  chunk_src_start[:, :] = np.where(has_any, g_chunks[:, :, 0], 0).astype(np.int32)
+
   return {
       "kda_conv_prev_idx": conv_prev_idx,
+      "kda_conv_linear_mask": conv_linear_mask,
+      "kda_conv_jump_dst": conv_jump_dst,
+      "kda_conv_jump_src": conv_jump_src,
+      "kda_conv_jump_tap": conv_jump_tap,
       "kda_gather_idx": gather_idx,
       "kda_scatter_idx": scatter_idx,
+      "kda_chunk_src_start": chunk_src_start,
+      "kda_chunk_valid_len": chunk_valid_len,
       "kda_resets": resets,
       "kda_branch_ops": branch_ops,
   }
@@ -2022,7 +2076,7 @@ class _TrainedRowsHostLoader:
       arr = np.asarray(arr)
       if name == "emo_branch_prefix_end":
         fill_val = -1
-      elif name in ("kda_conv_prev_idx", "kda_gather_idx"):
+      elif name in ("kda_conv_prev_idx", "kda_conv_jump_dst", "kda_conv_jump_src", "kda_gather_idx"):
         fill_val = seq_len
       else:
         fill_val = 0

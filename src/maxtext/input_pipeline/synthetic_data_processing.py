@@ -273,9 +273,16 @@ class PlaceHolderDataIterator:
           t_kda = seq_len + kda_pad
           n_kda = t_kda // kda_chunk
           conv_lags = max(int(getattr(config, "gdn_conv_kernel_dim", 4)) - 1, 1)
+          max_jumps = 2048
           batch["kda_conv_prev_idx"] = np.full((batch_size, seq_len, conv_lags), seq_len, dtype=np.int32)
+          batch["kda_conv_linear_mask"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["kda_conv_jump_dst"] = np.full((batch_size, max_jumps), seq_len, dtype=np.int32)
+          batch["kda_conv_jump_src"] = np.full((batch_size, max_jumps), seq_len, dtype=np.int32)
+          batch["kda_conv_jump_tap"] = np.zeros((batch_size, max_jumps), dtype=np.int32)
           batch["kda_gather_idx"] = np.full((batch_size, t_kda), seq_len, dtype=np.int32)
           batch["kda_scatter_idx"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["kda_chunk_src_start"] = np.zeros((batch_size, n_kda), dtype=np.int32)
+          batch["kda_chunk_valid_len"] = np.zeros((batch_size, n_kda), dtype=np.int32)
           batch["kda_resets"] = np.zeros((batch_size, t_kda), dtype=np.int32)
           batch["kda_branch_ops"] = np.zeros((batch_size, n_kda), dtype=np.int32)
 

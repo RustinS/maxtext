@@ -188,14 +188,28 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
       t_kda = seq_len_kda + kda_pad
       n_kda = t_kda // kda_chunk
       conv_lags = max(int(getattr(config, "gdn_conv_kernel_dim", 4)) - 1, 1)
+      max_jumps = 2048
       shaped_batch["kda_conv_prev_idx"] = jax.ShapeDtypeStruct(
           batch_shape[:-1] + (seq_len_kda, conv_lags), jnp.int32, sharding=_sh("kda_conv_prev_idx")
       )
+      shaped_batch["kda_conv_linear_mask"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (seq_len_kda,), jnp.int32, sharding=_sh("kda_conv_linear_mask")
+      )
+      for jkey in ("kda_conv_jump_dst", "kda_conv_jump_src", "kda_conv_jump_tap"):
+        shaped_batch[jkey] = jax.ShapeDtypeStruct(
+            batch_shape[:-1] + (max_jumps,), jnp.int32, sharding=_sh(jkey)
+        )
       shaped_batch["kda_gather_idx"] = jax.ShapeDtypeStruct(
           batch_shape[:-1] + (t_kda,), jnp.int32, sharding=_sh("kda_gather_idx")
       )
       shaped_batch["kda_scatter_idx"] = jax.ShapeDtypeStruct(
           batch_shape[:-1] + (seq_len_kda,), jnp.int32, sharding=_sh("kda_scatter_idx")
+      )
+      shaped_batch["kda_chunk_src_start"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (n_kda,), jnp.int32, sharding=_sh("kda_chunk_src_start")
+      )
+      shaped_batch["kda_chunk_valid_len"] = jax.ShapeDtypeStruct(
+          batch_shape[:-1] + (n_kda,), jnp.int32, sharding=_sh("kda_chunk_valid_len")
       )
       shaped_batch["kda_resets"] = jax.ShapeDtypeStruct(
           batch_shape[:-1] + (t_kda,), jnp.int32, sharding=_sh("kda_resets")

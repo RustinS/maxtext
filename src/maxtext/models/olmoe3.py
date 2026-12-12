@@ -57,6 +57,7 @@ from jax.ad_checkpoint import checkpoint_name
 from maxtext.common.common_types import Config, BATCH, LENGTH, EMBED
 from maxtext.kernels import head_norm  # pylint: disable=no-name-in-module
 from maxtext.kernels import kda  # pylint: disable=no-name-in-module
+from maxtext.kernels.kda import branch_gather as kda_branch_gather_ops  # pylint: disable=no-name-in-module
 from maxtext.kernels.kda import intra as kda_intra  # pylint: disable=no-name-in-module
 from maxtext.kernels.kda import scan as kda_scan  # pylint: disable=no-name-in-module
 from maxtext.layers import attentions
@@ -305,10 +306,64 @@ def branched_causal_depthwise_conv(
   return jax.nn.silu(acc)
 
 
+def sparse_branched_causal_depthwise_conv(
+    x: jnp.ndarray,
+    weight: jnp.ndarray,
+    conv_linear_mask: jnp.ndarray,
+    jump_dst: jnp.ndarray,
+    jump_src: jnp.ndarray,
+    jump_tap: jnp.ndarray,
+) -> jnp.ndarray:
+  """Fast exact branched causal depthwise 1D convolution with SiLU.
+
+  Computes the 99.9%+ linear shifts via static fusible ``jnp.pad``/slice (identical to
+  ``causal_depthwise_conv``) and applies only the tiny fixed-size ``[B, M]`` branch-jump patch
+  (``M << T``) via sparse gather/scatter, eliminating full-sequence 262K gathers and backward
+  ``scatter-add``s with exact numerical parity to ``branched_causal_depthwise_conv``.
+  """
+  seq_len = x.shape[1]
+  kernel_size = weight.shape[-1]
+  acc = x * weight[:, kernel_size - 1]
+  if kernel_size > 1:
+    for tap in range(kernel_size - 1):
+      lag = kernel_size - 1 - tap
+      shifted = jnp.pad(x, ((0, 0), (lag, 0), (0, 0)))[:, :seq_len, :]
+      lin_ok = ((conv_linear_mask >> tap) & 1) != 0
+      acc = acc + jnp.where(lin_ok[..., None], shifted, 0.0) * weight[:, tap]
+
+    valid = (jump_dst < seq_len) & (jump_src < seq_len)
+    # Spread invalid zero-patch indices across distinct rows [0, M) to avoid atomic contention on seq_len - 1.
+    dummy_idx = (jnp.arange(jump_dst.shape[1], dtype=jnp.int32) % max(seq_len, 1))[None, :]
+    safe_src = jnp.where(valid, jump_src, dummy_idx)
+    safe_dst = jnp.where(valid, jump_dst, dummy_idx)
+    b_idx = jnp.arange(x.shape[0])[:, None]
+    x_src = x[b_idx, safe_src]  # [B, M, W]
+    w_t = jnp.swapaxes(weight, 0, 1)[jump_tap]  # [B, M, W]
+    patch = jnp.where(valid[..., None], x_src * w_t, 0.0)
+    acc = acc.at[b_idx, safe_dst].add(patch)
+  return jax.nn.silu(acc)
+
+
 def _extract_kda_branch_plan(olmo_v8_meta: None | dict[str, Any]):
-  """Extract the 5 branched-KDA plan arrays from ``olmo_v8_meta``, or ``None`` if absent."""
+  """Extract branched-KDA plan arrays from ``olmo_v8_meta``, or ``None`` if absent."""
   if olmo_v8_meta is None or olmo_v8_meta.get("kda_gather_idx") is None:
     return None
+  if (
+      olmo_v8_meta.get("kda_conv_linear_mask") is not None
+      and olmo_v8_meta.get("kda_chunk_src_start") is not None
+  ):
+    return (
+        olmo_v8_meta["kda_conv_linear_mask"],
+        olmo_v8_meta["kda_conv_jump_dst"],
+        olmo_v8_meta["kda_conv_jump_src"],
+        olmo_v8_meta["kda_conv_jump_tap"],
+        olmo_v8_meta["kda_gather_idx"],
+        olmo_v8_meta["kda_scatter_idx"],
+        olmo_v8_meta["kda_chunk_src_start"],
+        olmo_v8_meta["kda_chunk_valid_len"],
+        olmo_v8_meta["kda_resets"],
+        olmo_v8_meta["kda_branch_ops"],
+    )
   return (
       olmo_v8_meta["kda_conv_prev_idx"],
       olmo_v8_meta["kda_gather_idx"],
@@ -327,6 +382,35 @@ def _pad_and_gather_kda_inputs(q, k, v, log_decay, beta, gather_idx):
     return t_pad[b_idx, gather_idx]
 
   return _gather(q), _gather(k), _gather(v), _gather(log_decay), _gather(beta)
+
+
+def _fast_gather_kda_inputs(
+    q, k, v, log_decay, beta, chunk_src_start, chunk_valid_len, gather_idx, scatter_idx
+):
+  """Fused zero-concat 4-stream Pallas chunk-DMA gather for `(q, k, v, log_decay)` + Pallas 1D `beta` gather."""
+  b_loc, t_full, h_loc, dk = q.shape
+  dv_loc = v.shape[-1]
+  t_kda = gather_idx.shape[1]
+  d_q = h_loc * dk
+  d_v = h_loc * dv_loc
+  q_k, k_k, v_k, ld_k = kda_branch_gather_ops.kda_branch_gather_4(
+      q.reshape(b_loc, t_full, d_q),
+      k.reshape(b_loc, t_full, d_q),
+      v.reshape(b_loc, t_full, d_v),
+      log_decay.reshape(b_loc, t_full, d_q),
+      chunk_src_start,
+      chunk_valid_len,
+      gather_idx,
+      scatter_idx,
+  )
+  q_k = q_k.reshape(b_loc, t_kda, h_loc, dk)
+  k_k = k_k.reshape(b_loc, t_kda, h_loc, dk)
+  v_k = v_k.reshape(b_loc, t_kda, h_loc, dv_loc)
+  ld_k = ld_k.reshape(b_loc, t_kda, h_loc, dk)
+  beta_k = kda_branch_gather_ops.kda_branch_gather_1d(
+      beta, chunk_src_start, chunk_valid_len, gather_idx, scatter_idx
+  )
+  return q_k, k_k, v_k, ld_k, beta_k
 
 
 class OLMoE3KimiDeltaAttention(nnx.Module):
@@ -521,10 +605,34 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     if branch_plan is None and self._use_flat_head_layout(seq_len):
       return self._flat_head_forward(q_in, k_in, v_in, f_in, g_in, b_in, q_conv, k_conv, v_conv, decoder_segment_ids)
     if branch_plan is not None:
-      conv_prev_idx, gather_idx, scatter_idx, kda_resets, kda_branch_ops = branch_plan
-      q = branched_causal_depthwise_conv(q_in, q_conv, conv_prev_idx).reshape(batch, seq_len, heads, dk)
-      k = branched_causal_depthwise_conv(k_in, k_conv, conv_prev_idx).reshape(batch, seq_len, heads, dk)
-      v = branched_causal_depthwise_conv(v_in, v_conv, conv_prev_idx).reshape(batch, seq_len, heads, dv)
+      if len(branch_plan) == 10:
+        (
+            conv_lin_mask,
+            jump_dst,
+            jump_src,
+            jump_tap,
+            gather_idx,
+            scatter_idx,
+            chunk_src_start,
+            chunk_valid_len,
+            kda_resets,
+            kda_branch_ops,
+        ) = branch_plan
+        qkv_in = jnp.concatenate([q_in, k_in, v_in], axis=-1)
+        qkv_w = jnp.concatenate([q_conv, k_conv, v_conv], axis=0)
+        qkv_out = sparse_branched_causal_depthwise_conv(
+            qkv_in, qkv_w, conv_lin_mask, jump_dst, jump_src, jump_tap
+        )
+        d_qk = heads * dk
+        q = qkv_out[..., :d_qk].reshape(batch, seq_len, heads, dk)
+        k = qkv_out[..., d_qk : 2 * d_qk].reshape(batch, seq_len, heads, dk)
+        v = qkv_out[..., 2 * d_qk :].reshape(batch, seq_len, heads, dv)
+      else:
+        conv_prev_idx, gather_idx, scatter_idx, kda_resets, kda_branch_ops = branch_plan
+        chunk_src_start = chunk_valid_len = None
+        q = branched_causal_depthwise_conv(q_in, q_conv, conv_prev_idx).reshape(batch, seq_len, heads, dk)
+        k = branched_causal_depthwise_conv(k_in, k_conv, conv_prev_idx).reshape(batch, seq_len, heads, dk)
+        v = branched_causal_depthwise_conv(v_in, v_conv, conv_prev_idx).reshape(batch, seq_len, heads, dv)
     else:
       q = causal_depthwise_conv(q_in, q_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dk)
       k = causal_depthwise_conv(k_in, k_conv, decoder_segment_ids).reshape(batch, seq_len, heads, dk)
@@ -552,11 +660,26 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       k = _l2_normalize(k.astype(jnp.float32))
       dt = self.dt_bias[...].reshape(1, 1, heads, dk)
       log_decay = -jnp.exp(self.A_log[...]).reshape(1, 1, heads, 1) * jax.nn.softplus(raw_g.astype(jnp.float32) + dt)
-      q_k, k_k, v_k, ld_k, beta_k = _pad_and_gather_kda_inputs(q, k, v, log_decay, beta, gather_idx)
+      if chunk_src_start is not None:
+        q_k, k_k, v_k, ld_k, beta_k = _fast_gather_kda_inputs(
+            q, k, v, log_decay, beta, chunk_src_start, chunk_valid_len, gather_idx, scatter_idx
+        )
+      else:
+        q_k, k_k, v_k, ld_k, beta_k = _pad_and_gather_kda_inputs(q, k, v, log_decay, beta, gather_idx)
       out_kda = self._chunk_kda(
           q_k, k_k, v_k, ld_k, beta_k, kda_resets.astype(bool), out_dtype=x.dtype, branch_ops=kda_branch_ops
       )
-      out = out_kda[jnp.arange(batch)[:, None], scatter_idx]
+      if chunk_src_start is not None:
+        out = kda_branch_gather_ops.kda_branch_scatter(
+            out_kda.reshape(batch, gather_idx.shape[1], heads * dv),
+            chunk_src_start,
+            chunk_valid_len,
+            gather_idx,
+            scatter_idx,
+            seq_len,
+        ).reshape(batch, seq_len, heads, dv)
+      else:
+        out = out_kda[jnp.arange(batch)[:, None], scatter_idx]
     elif self.config.use_tokamax_kda:
       out = self._tokamax_kda(q, k, v, raw_g, beta, decoder_segment_ids)
     else:
@@ -720,20 +843,25 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     if has_segments:
       in_specs.append(PartitionSpec(batch_axes, cp_axis))
     has_branch_plan = branch_plan is not None
+    fast_branch_plan = has_branch_plan and len(branch_plan) == 10
     chunk = cfg.gdn_chunk_size
     if has_branch_plan:
-      if not use_pallas_fused or chunk <= 0 or branch_plan[1].shape[1] % chunk != 0:
+      t_kda_len = branch_plan[4].shape[1] if fast_branch_plan else branch_plan[1].shape[1]
+      if not use_pallas_fused or chunk <= 0 or t_kda_len % chunk != 0:
         raise ValueError(
             "OLMo-3.5 v8 branched KDA under CP requires kda_chunked_impl='subblock', kda_pallas_fused=True, "
-            f"and T_kda ({branch_plan[1].shape[1]}) divisible by gdn_chunk_size ({chunk})."
+            f"and T_kda ({t_kda_len}) divisible by gdn_chunk_size ({chunk})."
         )
-      in_specs += [
-          PartitionSpec(batch_axes, None, None),  # kda_conv_prev_idx
-          PartitionSpec(batch_axes, None),  # kda_gather_idx
-          PartitionSpec(batch_axes, None),  # kda_scatter_idx
-          PartitionSpec(batch_axes, None),  # kda_resets
-          PartitionSpec(batch_axes, None),  # kda_branch_ops
-      ]
+      if fast_branch_plan:
+        in_specs += [PartitionSpec(batch_axes, None)] * 10
+      else:
+        in_specs += [
+            PartitionSpec(batch_axes, None, None),  # kda_conv_prev_idx
+            PartitionSpec(batch_axes, None),  # kda_gather_idx
+            PartitionSpec(batch_axes, None),  # kda_scatter_idx
+            PartitionSpec(batch_axes, None),  # kda_resets
+            PartitionSpec(batch_axes, None),  # kda_branch_ops
+        ]
 
     save = cfg.remat_policy == "custom" and cfg.kda_fused != "remat"
     state_dtype_jnp = jnp.float32 if cfg.gdn_state_dtype == "float32" else jnp.bfloat16
@@ -758,9 +886,26 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       else:
         seg_full = None
       if has_branch_plan:
-        conv_prev_, gather_, scatter_, resets_, branch_ops_ = extra_args[arg_idx : arg_idx + 5]
+        if fast_branch_plan:
+          (
+              conv_lin_mask_,
+              jump_dst_,
+              jump_src_,
+              jump_tap_,
+              gather_,
+              scatter_,
+              chunk_src_start_,
+              chunk_valid_len_,
+              resets_,
+              branch_ops_,
+          ) = extra_args[arg_idx : arg_idx + 10]
+          conv_prev_ = None
+        else:
+          conv_prev_, gather_, scatter_, resets_, branch_ops_ = extra_args[arg_idx : arg_idx + 5]
+          conv_lin_mask_ = jump_dst_ = jump_src_ = jump_tap_ = chunk_src_start_ = chunk_valid_len_ = None
       else:
         conv_prev_ = gather_ = scatter_ = resets_ = branch_ops_ = None
+        conv_lin_mask_ = jump_dst_ = jump_src_ = jump_tap_ = chunk_src_start_ = chunk_valid_len_ = None
 
       if v_splits == 1:
         q_f = packed_full[..., :dk].reshape(b_loc, t_full, h_loc * dk)
@@ -774,15 +919,28 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         v_f = packed_full[..., 3 * dk :].reshape(b_loc, t_full, h_loc * dv_loc)
 
       if has_branch_plan:
-        q = branched_causal_depthwise_conv(q_f, qc_.reshape(h_loc * dk, -1), conv_prev_).reshape(
-            b_loc, t_full, h_loc, dk
-        )
-        k = branched_causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), conv_prev_).reshape(
-            b_loc, t_full, h_loc, dk
-        )
-        v = branched_causal_depthwise_conv(v_f, vc_.reshape(h_loc * dv_loc, -1), conv_prev_).reshape(
-            b_loc, t_full, h_loc, dv_loc
-        )
+        if fast_branch_plan:
+          d_qk_loc = h_loc * dk
+          qkv_f = jnp.concatenate([q_f, k_f, v_f], axis=-1)
+          qkv_w = jnp.concatenate(
+              [qc_.reshape(d_qk_loc, -1), kc_.reshape(d_qk_loc, -1), vc_.reshape(h_loc * dv_loc, -1)], axis=0
+          )
+          qkv_c = sparse_branched_causal_depthwise_conv(
+              qkv_f, qkv_w, conv_lin_mask_, jump_dst_, jump_src_, jump_tap_
+          )
+          q = qkv_c[..., :d_qk_loc].reshape(b_loc, t_full, h_loc, dk)
+          k = qkv_c[..., d_qk_loc : 2 * d_qk_loc].reshape(b_loc, t_full, h_loc, dk)
+          v = qkv_c[..., 2 * d_qk_loc :].reshape(b_loc, t_full, h_loc, dv_loc)
+        else:
+          q = branched_causal_depthwise_conv(q_f, qc_.reshape(h_loc * dk, -1), conv_prev_).reshape(
+              b_loc, t_full, h_loc, dk
+          )
+          k = branched_causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), conv_prev_).reshape(
+              b_loc, t_full, h_loc, dk
+          )
+          v = branched_causal_depthwise_conv(v_f, vc_.reshape(h_loc * dv_loc, -1), conv_prev_).reshape(
+              b_loc, t_full, h_loc, dv_loc
+          )
       else:
         q = causal_depthwise_conv(q_f, qc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
         k = causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
@@ -794,7 +952,12 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
           rg_f.astype(jnp.float32) + dtb_.reshape(1, 1, h_loc, dk)
       )
       if has_branch_plan:
-        q_k, k_k, v_k, ld_k, beta_k = _pad_and_gather_kda_inputs(q, k, v, log_decay, beta_full, gather_)
+        if fast_branch_plan:
+          q_k, k_k, v_k, ld_k, beta_k = _fast_gather_kda_inputs(
+              q, k, v, log_decay, beta_full, chunk_src_start_, chunk_valid_len_, gather_, scatter_
+          )
+        else:
+          q_k, k_k, v_k, ld_k, beta_k = _pad_and_gather_kda_inputs(q, k, v, log_decay, beta_full, gather_)
         out_kda = kda.chunk_kda(
             q_k,
             k_k,
@@ -812,7 +975,17 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
             save_residuals=cfg.kda_fused_residuals if save else False,
             state_stride=cfg.kda_fused_state_stride,
         )
-        out_full = out_kda[jnp.arange(b_loc)[:, None], scatter_]
+        if fast_branch_plan:
+          out_full = kda_branch_gather_ops.kda_branch_scatter(
+              out_kda.reshape(b_loc, gather_.shape[1], h_loc * dv_loc),
+              chunk_src_start_,
+              chunk_valid_len_,
+              gather_,
+              scatter_,
+              t_full,
+          ).reshape(b_loc, t_full, h_loc, dv_loc)
+        else:
+          out_full = out_kda[jnp.arange(b_loc)[:, None], scatter_]
       else:
         if seg_full is None:
           resets = jnp.zeros((b_loc, t_full), dtype=bool)
