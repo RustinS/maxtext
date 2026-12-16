@@ -1424,6 +1424,19 @@ class MoEGeneral(BaseModel):
       False,
       description="EMo document-pool routing (OLMoE3): restrict each packed document's top-k to a per-document expert pool.",
   )
+  emo_resample_per_step: bool = Field(
+      False,
+      description="Derive OLMoE3 EMo pool draws from the training step, micro-batch, layer, and batch shard (oe-planning#142).",
+  )
+  emo_resample_shared_across_layers: bool = Field(
+      False,
+      description="With emo_resample_per_step, draw one EMo pool size per document shared by every MoE layer (oe-planning#143).",
+  )
+  emo_pool_probe: bool = Field(
+      False,
+      description="Debug: log each MoE layer's applied EMo pool sizes per step (learning/block_XX/emo_pool_*); needs"
+      " olmoe3_router_metrics and a positive load_balance_loss_weight.",
+  )
   emo_min_document_expert_pool: int = Field(
       16, description="Smallest EMo training pool size (must be >= num_experts_per_tok)."
   )
@@ -3598,6 +3611,13 @@ class Optimizer(BaseModel):
       description="The rolling interval to calculate the mean and standard deviation.",
   )
   skip_step_scaling_factor: float = Field(6.0, description="The scaling factor to determine if a spike occurred.")
+  olmo_skip_nonfinite_only: bool = Field(
+      False,
+      description=(
+          "When True (requires skip_step_on_spikes=True), skip optimizer updates only on non-finite "
+          "loss or grad_norm, disabling the rolling-statistics spike filter."
+      ),
+  )
   gradient_accumulation_steps: PositiveInt = Field(
       1, description="Number of steps to accumulate gradients before updating."
   )
@@ -4356,6 +4376,52 @@ class VisionTower(BaseModel):
   olmo_connector_pool_size: int = Field(
       4,
       description="Patch group pool size in OLMo35VisionConnector (2x2 = 4).",
+  )
+  olmo_connector_pre_norm: bool = Field(
+      False,
+      description=(
+          "Apply bias-free FP32 RMSNorm (eps=1e-6) before pooling (input_norm) and before the "
+          "SwiGLU projector (projector_input_norm) in OLMo35VisionConnector (OLMo-core v8 pre_norm=True)."
+      ),
+  )
+  olmo_splice_before_embedding_norm: bool = Field(
+      False,
+      description=(
+          "Splice OLMo 3.5 projected image features (+=) onto raw unscaled token embeddings BEFORE "
+          "applying sqrt(emb_dim) scaling and embedding_norm (OLMo-core v8 splice_before_embedding_norm=True)."
+      ),
+  )
+  olmo_connector_weight_decay: float = Field(
+      0.0,
+      description=(
+          "AdamW weight decay applied specifically to OLMo35VisionConnector linear kernels "
+          "(pooling/{wq,wk,wv,wo}/kernel and projector/{w1,w2,w3}/kernel), keeping biases and norms at 0.0."
+      ),
+  )
+  olmo_bidirectional_image_attention: bool = Field(
+      False,
+      description=(
+          "Enable OLMo 3.5 v8 per-image bidirectional attention within each contiguous image span "
+          "(splitting on text->image transitions, document boundaries, and <low_res_im_start>=100282) "
+          "and span-max Scalable-Softmax visible lengths (image_span_ids + ssmax_positions)."
+      ),
+  )
+  olmo_splash_bidir_offset: int = Field(
+      6144,
+      description=(
+          "Upper-diagonal static CausalMask offset (tokens) in Splash Attention when OLMo 3.5 v8 "
+          "bidirectional image spans are active. Must be >= max contiguous image span length."
+      ),
+  )
+  olmo_fa_local_cp_load_balance: bool = Field(
+      False,
+      description=(
+          "Enable FA-local mirror-pair CP load balancing inside TPU Splash Attention when global "
+          "context_parallel_load_balance=False (e.g., hybrid KDA+FA models). Swaps only the second half of "
+          "each CP shard's Q (and Q mask IDs) with mirror rank (cp_size - 1 - r) before Splash Attention and "
+          "swaps the output half back afterward, achieving 1.00x causal-triangle load balance with zero math "
+          "change and without reordering K/V or KDA layers."
+      ),
   )
   olmo_max_crops_per_seq: int = Field(
       64,
@@ -6672,6 +6738,18 @@ class MaxTextConfig(
       self.validate_moe_dropless_fallback()
       self.validate_moe_log_max_load_ratio()
       self.validate_moe_tc_ragged_sort()
+    if self.emo_resample_per_step and (
+        self.decoder_block != DecoderBlockType.OLMOE3
+        or not self.emo_enabled
+        or not self.sparse_matmul
+        or self.use_ring_of_experts
+        or self.te_moe_block
+        or self.using_pipeline_parallelism
+        or self.enable_diloco
+    ):
+      raise ValueError("emo_resample_per_step requires OLMoE3 EMo with sparse all-to-all routing.")
+    if self.emo_resample_shared_across_layers and not self.emo_resample_per_step:
+      raise ValueError("emo_resample_shared_across_layers requires emo_resample_per_step=True.")
     self.validate_num_moe_emb_chunks()
     self.validate_moe_quantize_token_all_gather()
     self.validate_moe_topk_before_ep_all_gather()

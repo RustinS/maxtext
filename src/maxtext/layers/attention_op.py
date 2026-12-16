@@ -64,6 +64,7 @@ from maxtext.common.common_types import (
 )
 from maxtext.inference.kvcache import KVQuant, KVTensor
 from maxtext.kernels.attention import jax_flash_attention
+from maxtext.kernels.attention import splash_attention_kernel as maxtext_splash_kernel
 from maxtext.kernels.attention import tokamax_ring_attention
 from maxtext.kernels.attention import ulysses_attention
 from maxtext.kernels.attention import usp_attention
@@ -1015,6 +1016,8 @@ class AttentionOp(nnx.Module):
       pad_kv_total: int = 0,
       decoder_segment_ids_kv: Optional[Array] = None,
       attention_type: AttentionType | None = None,
+      image_span_ids: Optional[Array] = None,
+      subsegment_ids: Optional[Array] = None,
   ) -> Array | None:
     """Generates a combined attention mask for Transformer models.
 
@@ -1161,6 +1164,15 @@ class AttentionOp(nnx.Module):
         # as mentioned in SARATHI - https://arxiv.org/abs/2308.16369
         causal_mask = (col_ids <= row_ids + next_pos)[None, None, None, :, :]
 
+    if image_span_ids is not None and model_mode != MODEL_MODE_AUTOREGRESSIVE:
+      key_sharding = self._logical_to_mesh_axes((SEGMENT_ID_BATCH, None))
+      img_ids = self._maybe_shard_with_pspec(image_span_ids, key_sharding)
+      q_img = img_ids[:, next_pos : next_pos + q_seq_len] if previous_chunk is not None else img_ids
+      kv_img = img_ids
+      img_bidir = ((q_img[:, :, None] > 0) & (q_img[:, :, None] == kv_img[:, None, :]))[:, None, None, :, :]
+      if causal_mask is not None:
+        causal_mask = jnp.logical_or(causal_mask, img_bidir)
+
     output_mask = None
     if (mask is not None) and (causal_mask is not None):
       output_mask = jnp.logical_and(mask, causal_mask)
@@ -1168,6 +1180,14 @@ class AttentionOp(nnx.Module):
       output_mask = mask
     elif causal_mask is not None:
       output_mask = causal_mask
+
+    if subsegment_ids is not None and model_mode != MODEL_MODE_AUTOREGRESSIVE:
+      key_sharding = self._logical_to_mesh_axes((SEGMENT_ID_BATCH, None))
+      sub_ids = self._maybe_shard_with_pspec(subsegment_ids, key_sharding)
+      q_sub = sub_ids[:, next_pos : next_pos + q_seq_len] if previous_chunk is not None else sub_ids
+      kv_sub = sub_ids
+      sub_mask = (q_sub[:, :, None] <= kv_sub[:, None, :])[:, None, None, :, :]
+      output_mask = sub_mask if output_mask is None else jnp.logical_and(output_mask, sub_mask)
 
     if attention_type == AttentionType.LOCAL_SLIDING and output_mask is not None:
       if self.sliding_window_size is None:
@@ -1602,6 +1622,8 @@ class AttentionOp(nnx.Module):
       decoder_segment_ids_kv: Optional[Array] = None,
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
+      image_span_ids: Optional[Array] = None,
+      subsegment_ids: Optional[Array] = None,
       *,
       qk_product_einsum: Callable[..., Array],
       wv_product_einsum: Callable[..., Array],
@@ -1678,6 +1700,8 @@ class AttentionOp(nnx.Module):
           compressed_mask=compressed_mask,
           record_max_logits=record_max_logits,
           decoder_segment_ids_kv=decoder_segment_ids_kv,
+          image_span_ids=image_span_ids,
+          subsegment_ids=subsegment_ids,
           qk_product_einsum=qk_product_einsum,
           wv_product_einsum=wv_product_einsum,
       )
@@ -1710,6 +1734,8 @@ class AttentionOp(nnx.Module):
             decoder_segment_ids_kv=decoder_segment_ids_kv,
             pad_kv_total=pad_kv_total,
             compress_ratio=compress_ratio,
+            image_span_ids=image_span_ids,
+            subsegment_ids=subsegment_ids,
         )
         if max_logits is not None:
           self.max_logits = nnx.Intermediate(max_logits)
@@ -1731,10 +1757,16 @@ class AttentionOp(nnx.Module):
               model_mode,
               bidirectional_mask=bidirectional_mask,
               record_max_logits=record_max_logits,
+              image_span_ids=image_span_ids,
+              subsegment_ids=subsegment_ids,
               qk_product_einsum=qk_product_einsum,
               wv_product_einsum=wv_product_einsum,
           )
         else:
+          if image_span_ids is not None or subsegment_ids is not None:
+            raise NotImplementedError(
+                "OLMo-3.5 v8 image_span_ids/subsegment_ids masking is only supported with TPU Splash or dot_product."
+            )
           validate_gpu_flash_attention(sinks, record_max_logits, attention_kernel=self.attention_kernel)
           mask = tokamax_attention_base.Mask(is_causal=True)
           if decoder_segment_ids is not None:
@@ -1744,6 +1776,10 @@ class AttentionOp(nnx.Module):
           out = gpu_flash_attn(query, key, value, logits_scale=1.0, mask=mask)
           return out, None, None
     elif self.attention_kernel == "cudnn_flash_te":
+      if image_span_ids is not None or subsegment_ids is not None:
+        raise NotImplementedError(
+            "OLMo-3.5 v8 image_span_ids/subsegment_ids masking is only supported with TPU Splash or dot_product."
+        )
       validate_gpu_flash_attention(sinks, record_max_logits, attention_kernel=self.attention_kernel)
       if isinstance(key, KVTensor):
         key = key.dequant()
@@ -1768,6 +1804,10 @@ class AttentionOp(nnx.Module):
           None,
       )
     elif self.attention_kernel == "cudnn_flash_jax":
+      if image_span_ids is not None or subsegment_ids is not None:
+        raise NotImplementedError(
+            "OLMo-3.5 v8 image_span_ids/subsegment_ids masking is only supported with TPU Splash or dot_product."
+        )
       return (
           *self.cudnn_jax_flash_attention(query, key, value, decoder_segment_ids, model_mode),
           None,
@@ -1888,6 +1928,8 @@ class AttentionOp(nnx.Module):
       decoder_segment_ids_kv: Array | None = None,
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
+      image_span_ids: Array | None = None,
+      subsegment_ids: Array | None = None,
   ) -> tuple[Array, Array]:
     """TPU Flash Attention."""
 
@@ -1896,6 +1938,29 @@ class AttentionOp(nnx.Module):
     use_usp = usp_attention.is_context_parallel_usp_requested(self.config)
     cp_size = self._context_parallel_size()
     load_balanced_context_parallel = self._load_balanced_context_parallel()
+    has_v8_mask = (image_span_ids is not None) or (subsegment_ids is not None)
+    if has_v8_mask:
+      if use_tokamax_ring or use_ulysses or use_usp:
+        raise ValueError(
+            "OLMo-3.5 v8 image_span_ids/subsegment_ids masking is only supported with all-gather TPU Splash Attention."
+        )
+      if self.config.use_tokamax_splash or self.config.use_jax_splash:
+        raise ValueError(
+            "OLMo-3.5 v8 image_span_ids/subsegment_ids masking requires use_tokamax_splash=False and "
+            "use_jax_splash=False (uses in-tree Splash Attention)."
+        )
+      if load_balanced_context_parallel:
+        raise ValueError(
+            "OLMo-3.5 v8 image_span_ids/subsegment_ids masking requires context_parallel_load_balance=False."
+        )
+      if sinks is not None:
+        raise ValueError("OLMo-3.5 v8 image_span_ids/subsegment_ids masking does not support attention sinks.")
+      if self.attention_type != AttentionType.GLOBAL:
+        raise ValueError(
+            f"OLMo-3.5 v8 image_span_ids/subsegment_ids masking requires GLOBAL attention, got {self.attention_type}."
+        )
+      if record_max_logits:
+        raise NotImplementedError("record_max_logits not supported with OLMo-3.5 v8 Splash Attention.")
     if use_tokamax_ring:
       self._validate_tpu_tokamax_ring_runtime(
           model_mode=model_mode,
@@ -1988,6 +2053,12 @@ class AttentionOp(nnx.Module):
     if decoder_segment_ids is not None:
       segment_axis_names_q = self._logical_to_mesh_axes((BATCH_ATTN, Q_LENGTH))
       segment_axis_names_kv = self._logical_to_mesh_axes((BATCH_ATTN, KV_LENGTH))
+    v8_q_axis_names = self._logical_to_mesh_axes((BATCH_ATTN, Q_LENGTH))
+    v8_kv_axis_names = self._logical_to_mesh_axes((BATCH_ATTN, KV_LENGTH))
+    image_span_ids_q_spec = v8_q_axis_names if image_span_ids is not None else None
+    image_span_ids_kv_spec = v8_kv_axis_names if image_span_ids is not None else None
+    subsegment_ids_q_spec = v8_q_axis_names if subsegment_ids is not None else None
+    subsegment_ids_kv_spec = v8_kv_axis_names if subsegment_ids is not None else None
 
     axis_names_splash_kernel = self._logical_to_mesh_axes(self.flash_axis_names_splash_kernel)
     axis_names_q = self._logical_to_mesh_axes(self.flash_axis_names_q)
@@ -2047,6 +2118,10 @@ class AttentionOp(nnx.Module):
         and cp_size > 1
         and not (use_tokamax_ring or use_ulysses or use_usp)
     )
+    if has_v8_mask and use_cp_all_gather_in_shard_map:
+      raise ValueError(
+          "OLMo-3.5 v8 image_span_ids/subsegment_ids masking requires cp_all_gather_in_shard_map=False."
+      )
     cp_gather_axes = None
     if use_cp_all_gather_in_shard_map:
       q_seq_entry = axis_names_q[2]
@@ -2085,6 +2160,11 @@ class AttentionOp(nnx.Module):
         and not load_balanced_context_parallel
         and not (use_tokamax_ring or use_ulysses or use_usp)
     )
+    if has_v8_mask and use_attention_local_lb:
+      raise ValueError(
+          "OLMo-3.5 v8 image_span_ids/subsegment_ids masking requires attention_local_load_balance=False "
+          "(use olmo_fa_local_cp_load_balance=True instead)."
+      )
     lb_q_axes = None
     if use_attention_local_lb:
       lb_q_axes = sharding_utils.mesh_axes_for_dim(axis_names_q[2])
@@ -2180,7 +2260,8 @@ class AttentionOp(nnx.Module):
             **diag_skip_kwargs,
         )
       else:
-        sa_config = splash_attention_kernel.BlockSizes(
+        splash_mod = maxtext_splash_kernel if has_v8_mask else splash_attention_kernel
+        sa_config = splash_mod.BlockSizes(
             block_q=min(block_q, query.shape[2]),
             block_kv=min(block_kv, key.shape[2]),
             block_kv_compute=min(block_kv_compute, key.shape[2]),
@@ -2190,12 +2271,14 @@ class AttentionOp(nnx.Module):
             block_q_dq=None if self.use_fused_bwd_kernel else min(block_q_dq, query.shape[2]),
             block_kv_dq=None if self.use_fused_bwd_kernel else min(block_kv_dq, key.shape[2]),
             use_fused_bwd_kernel=self.use_fused_bwd_kernel,
-            q_layout=splash_attention_kernel.QKVLayout[q_layout],
-            k_layout=splash_attention_kernel.QKVLayout[k_layout],
-            v_layout=splash_attention_kernel.QKVLayout[v_layout],
+            q_layout=splash_mod.QKVLayout[q_layout],
+            k_layout=splash_mod.QKVLayout[k_layout],
+            v_layout=splash_mod.QKVLayout[v_layout],
         )
       return sa_config
 
+    use_fa_local_cp_lb = False
+    fa_local_cp_axis = None
     if use_tokamax_ring or use_usp:
       sa_config, splash_kernel, segment_axis_names_splash_kernel = (
           tokamax_ring_attention.make_sharded_ring_attention_kernel(
@@ -2244,6 +2327,36 @@ class AttentionOp(nnx.Module):
 
       mask_module = tokamax_splash_mask if self.config.use_tokamax_splash else splash_attention_mask
       use_load_balanced_cp = cp_size > 1 and (load_balanced_context_parallel or use_attention_local_lb)
+      q_seq_mesh_axes = self._logical_to_mesh_axes((Q_LENGTH,))[0] if self.mesh is not None else None
+      if isinstance(q_seq_mesh_axes, str):
+        q_seq_mesh_axes = (q_seq_mesh_axes,)
+      active_q_cp_axes = tuple(
+          ax
+          for ax in (q_seq_mesh_axes or ())
+          if ax is not None and ax != self.config.ulysses_context_sharding and self.mesh.shape.get(ax, 1) > 1
+      )
+      fa_local_cp_axis = active_q_cp_axes[0] if len(active_q_cp_axes) == 1 else None
+      max_splash_bq = max(
+          b
+          for b in (
+              getattr(sa_config, "block_q", None),
+              getattr(sa_config, "block_q_dkv", None),
+              getattr(sa_config, "block_q_dq", None),
+          )
+          if b is not None
+      )
+      use_fa_local_cp_lb = (
+          bool(getattr(self.config, "olmo_fa_local_cp_load_balance", False))
+          and cp_size > 1
+          and cp_size % 2 == 0
+          and fa_local_cp_axis is not None
+          and not use_load_balanced_cp
+          and not self.config.use_tokamax_splash
+          and not self.config.use_jax_splash
+          and self.attention_type == AttentionType.GLOBAL
+          and (query.shape[2] // cp_size) % 2 == 0
+          and (query.shape[2] // (2 * cp_size)) % max_splash_bq == 0
+      )
       if self.attention_type == AttentionType.FULL:
         mask = mask_module.FullMask(mask_shape)
       elif self.attention_type == AttentionType.COMPRESSED:
@@ -2281,7 +2394,17 @@ class AttentionOp(nnx.Module):
             **mask_kwargs,
         )
       else:
-        mask = mask_module.CausalMask(shape=mask_shape)
+        if has_v8_mask and image_span_ids is not None:
+          bidir_offset = min(int(getattr(self.config, "olmo_splash_bidir_offset", 6144)), max(mask_shape[1] - 2, 0))
+          if use_fa_local_cp_lb:
+            mask = MirrorSwapCausalMask(shape=mask_shape, offset=bidir_offset, cp_size=cp_size)
+          else:
+            mask = mask_module.CausalMask(shape=mask_shape, offset=bidir_offset)
+        else:
+          if use_fa_local_cp_lb:
+            mask = MirrorSwapCausalMask(shape=mask_shape, offset=0, cp_size=cp_size)
+          else:
+            mask = mask_module.CausalMask(shape=mask_shape)
 
       if use_load_balanced_cp and self.attention_type not in (
           AttentionType.FULL,
@@ -2375,7 +2498,8 @@ class AttentionOp(nnx.Module):
           ],
       )
       def wrap_jax_splash_kernel(multi_head_mask, shard_head_size=1):
-        splash_kernel = splash_attention_kernel.make_splash_mha(
+        splash_mod = maxtext_splash_kernel if has_v8_mask else splash_attention_kernel
+        splash_kernel = splash_mod.make_splash_mha(
             mask=multi_head_mask,
             head_shards=shard_head_size,  # the size of the axis if sharding over heads
             q_seq_shards=cp_size,  # axis for sequence sharding
@@ -2436,6 +2560,10 @@ class AttentionOp(nnx.Module):
             None,  # no sharding for load_balanced_context_parallel
             sink_axis_names,  # sharding align with query heads
             indexer_mask_axis_names,
+            image_span_ids_q_spec,
+            image_span_ids_kv_spec,
+            subsegment_ids_q_spec,
+            subsegment_ids_kv_spec,
         ),
         out_specs=out_specs,
         check_vma=False,
@@ -2464,6 +2592,10 @@ class AttentionOp(nnx.Module):
         load_balanced_context_parallel,
         sinks,
         indexer_mask,
+        image_span_ids_q,
+        image_span_ids_kv,
+        subsegment_ids_q,
+        subsegment_ids_kv,
     ):
       if use_tokamax_ring:
         attention_output = tokamax_ring_attention.call_ring_attention(
@@ -2703,9 +2835,36 @@ class AttentionOp(nnx.Module):
           # (e.g., max_logits) required for QK-Clip. Use tokamax splash attention if max logit recording is needed.
           raise NotImplementedError("record_max_logits not supported for jax_splash")
       else:
-        attention_output = jax.vmap(splash_kernel, in_axes=(0, 0, 0, 0, None))(
-            query, key, value, decoder_segment_ids_tuple, sinks
-        )
+        if use_fa_local_cp_lb:
+          query = _mirror_swap_second_half(query, 2, cp_size, fa_local_cp_axis)
+          decoder_segment_ids_q = _mirror_swap_second_half(decoder_segment_ids_q, 1, cp_size, fa_local_cp_axis)
+          image_span_ids_q = _mirror_swap_second_half(image_span_ids_q, 1, cp_size, fa_local_cp_axis)
+          subsegment_ids_q = _mirror_swap_second_half(subsegment_ids_q, 1, cp_size, fa_local_cp_axis)
+          if not has_v8_mask and decoder_segment_ids_q is not None:
+            decoder_segment_ids_tuple = splash_attention_kernel.SegmentIds(
+                decoder_segment_ids_q, decoder_segment_ids_kv
+            )
+        if has_v8_mask:
+          v8_seg_tuple = (
+              maxtext_splash_kernel.SegmentIds(decoder_segment_ids_q, decoder_segment_ids_kv)
+              if decoder_segment_ids_q is not None
+              else None
+          )
+          v8_extra = maxtext_splash_kernel.V8MaskIds(
+              q_img=image_span_ids_q,
+              kv_img=image_span_ids_kv,
+              q_sub=subsegment_ids_q,
+              kv_sub=subsegment_ids_kv,
+          )
+          attention_output = jax.vmap(splash_kernel, in_axes=(0, 0, 0, 0, 0))(
+              query, key, value, v8_seg_tuple, v8_extra
+          )
+        else:
+          attention_output = jax.vmap(splash_kernel, in_axes=(0, 0, 0, 0, None))(
+              query, key, value, decoder_segment_ids_tuple, sinks
+          )
+        if use_fa_local_cp_lb:
+          attention_output = _mirror_swap_second_half(attention_output, 2, cp_size, fa_local_cp_axis)
         if record_max_logits:
           raise NotImplementedError("record_max_logits not supported for legacy splash")
 
@@ -2718,6 +2877,10 @@ class AttentionOp(nnx.Module):
     decoder_segment_ids_kv = self._maybe_shard_with_pspec(decoder_segment_ids_kv_in, segment_axis_names_kv)
     sinks = self._maybe_shard_with_pspec(sinks, sink_axis_names)
     indexer_mask = self._maybe_shard_with_pspec(indexer_mask, indexer_mask_axis_names)
+    image_span_ids_q = self._maybe_shard_with_pspec(image_span_ids, image_span_ids_q_spec)
+    image_span_ids_kv = self._maybe_shard_with_pspec(image_span_ids, image_span_ids_kv_spec)
+    subsegment_ids_q = self._maybe_shard_with_pspec(subsegment_ids, subsegment_ids_q_spec)
+    subsegment_ids_kv = self._maybe_shard_with_pspec(subsegment_ids, subsegment_ids_kv_spec)
 
     ret = wrap_flash_attention(
         query,
@@ -2731,6 +2894,10 @@ class AttentionOp(nnx.Module):
         load_balanced_context_parallel,
         sinks,
         indexer_mask,
+        image_span_ids_q,
+        image_span_ids_kv,
+        subsegment_ids_q,
+        subsegment_ids_kv,
     )
 
     x, max_logits = ret
@@ -3082,6 +3249,8 @@ class AttentionOp(nnx.Module):
       compressed_mask: Optional[Array] = None,
       record_max_logits: bool = False,
       decoder_segment_ids_kv: Optional[Array] = None,
+      image_span_ids: Optional[Array] = None,
+      subsegment_ids: Optional[Array] = None,
       *,
       qk_product_einsum: Callable[..., Array],
       wv_product_einsum: Callable[..., Array],
@@ -3155,6 +3324,8 @@ class AttentionOp(nnx.Module):
         compressed_mask=compressed_mask,
         segment_positions=segment_positions,
         decoder_segment_ids_kv=decoder_segment_ids_kv,
+        image_span_ids=image_span_ids,
+        subsegment_ids=subsegment_ids,
     )
 
     if self.config.moba:
@@ -3374,6 +3545,8 @@ class AttentionOp(nnx.Module):
       decoder_segment_ids_kv: Optional[Array] = None,
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
+      image_span_ids: Optional[Array] = None,
+      subsegment_ids: Optional[Array] = None,
   ):
     if cached_values is None:
       prefill_kv_cache, ar_kv_cache = None, None
@@ -3423,6 +3596,8 @@ class AttentionOp(nnx.Module):
         decoder_segment_ids_kv=decoder_segment_ids_kv,
         pad_kv_total=pad_kv_total,
         compress_ratio=compress_ratio,
+        image_span_ids=image_span_ids,
+        subsegment_ids=subsegment_ids,
     )
 
     if ar_kv_cache is None:
@@ -3519,6 +3694,71 @@ class LoadBalancedCausalMask(splash_attention_mask._ComputableMask):
     if not isinstance(other, type(self)):
       return NotImplemented
 
+    return self.shape == other.shape and self.offset == other.offset and np.array_equal(self.q_sequence, other.q_sequence)
+
+  def __hash__(self):
+    return hash(
+        (
+            type(self),
+            self.shape,
+            self.offset,
+            self.q_sequence.tobytes() if self.q_sequence is not None else None,
+        )
+    )
+
+
+def _mirror_swap_second_half(
+    tensor: jax.Array | None,
+    axis: int,
+    cp_size: int,
+    axis_name: str,
+) -> jax.Array | None:
+  """Swaps the second half of `tensor` along `axis` with mirror CP rank `cp_size - 1 - r` (self-inverse)."""
+  if tensor is None:
+    return None
+  n = tensor.shape[axis]
+  half = n // 2
+  first = jax.lax.slice_in_dim(tensor, 0, half, axis=axis)
+  second = jax.lax.slice_in_dim(tensor, half, n, axis=axis)
+  perm = [(i, cp_size - 1 - i) for i in range(cp_size)]
+  second = jax.lax.ppermute(second, axis_name=axis_name, perm=perm)
+  return jnp.concatenate([first, second], axis=axis)
+
+
+class MirrorSwapCausalMask(splash_attention_mask._ComputableMask):
+  """Causal mask (with optional upper-diagonal offset) for FA-local mirror-pair CP load balance."""
+
+  offset: int
+  shape: tuple[int, int]
+  cp_size: int
+
+  def __init__(
+      self,
+      shape: tuple[int, int],
+      offset: int = 0,
+      shard_count: int = 1,
+      cp_size: int = 4,
+  ):
+    self.offset = offset
+    self.cp_size = cp_size
+
+    def causal_mask_function(q_ids, kv_ids):
+      if self.offset == 0:
+        return q_ids >= kv_ids
+      return q_ids + self.offset >= kv_ids
+
+    super().__init__(
+        shape=shape,
+        mask_function=causal_mask_function,
+        shard_count=shard_count,
+    )
+    arr = np.arange(shape[0], dtype=np.int32).reshape(cp_size, 2, -1)
+    arr[:, 1, :] = arr[::-1, 1, :]
+    self.q_sequence = arr.reshape(-1)
+
+  def __eq__(self, other: object):
+    if not isinstance(other, type(self)):
+      return NotImplemented
     return self.shape == other.shape and self.offset == other.offset and np.array_equal(self.q_sequence, other.q_sequence)
 
   def __hash__(self):

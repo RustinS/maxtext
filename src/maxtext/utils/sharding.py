@@ -90,6 +90,9 @@ def get_input_data_sharding(config, mesh, rules=None):
       shardings["loss_weights"] = data_sharding
     if ds_type == "olmo_mm":
       shardings["router_token_mask"] = data_sharding
+      if bool(getattr(config, "olmo_bidirectional_image_attention", False)):
+        for bidir_key in ("image_span_ids", "ssmax_positions"):
+          shardings[bidir_key] = data_sharding
     return shardings
   return data_sharding
 

@@ -1623,8 +1623,9 @@ class NNXDecoder(nnx.Module):
         else self.embed_tokens(shared_embedding, decoder_input_tokens, model_mode)
     )
 
-    if self.embedding_norm is not None:
-      # OLMoE3: scale by sqrt(d_model), then RMSNorm (reference `embed_scale`).
+    splice_before_emb_norm = bool(getattr(cfg, "olmo_splice_before_embedding_norm", False))
+    if self.embedding_norm is not None and not splice_before_emb_norm:
+      # OLMoE3 (legacy v6): scale by sqrt(d_model), then RMSNorm before multimodal splicing.
       y = self.embedding_norm(y * (cfg.emb_dim**0.5))
 
     # Precomputed embeddings are complete (including any multimodal replacements),
@@ -1721,6 +1722,10 @@ class NNXDecoder(nnx.Module):
           )
         else:
           raise ValueError(f"Unsupported model_name for audio: {cfg.model_name}")
+
+    if self.embedding_norm is not None and splice_before_emb_norm:
+      # OLMoE3 v8: splice projected image features first, then scale by sqrt(d_model) and RMSNorm.
+      y = self.embedding_norm(y * (cfg.emb_dim**0.5))
 
     y = self.dropout(y, deterministic=deterministic)
     y = y.astype(cfg.dtype)
@@ -1983,6 +1988,7 @@ class NNXDecoder(nnx.Module):
       multimodal_input: None | MultimodalInput = None,
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings=None,
+      olmo_v8_meta: None | dict[str, Any] = None,
   ):
     cfg = self.config
     assert decoder_input_tokens.ndim == 2  # [batch, len]
@@ -2059,6 +2065,9 @@ class NNXDecoder(nnx.Module):
 
     if forced_routed_experts is not None:
       layer_kwargs["forced_routed_experts"] = forced_routed_experts
+
+    if self.is_olmoe3 and olmo_v8_meta is not None:
+      layer_kwargs["olmo_v8_meta"] = olmo_v8_meta
 
     if getattr(cfg, "using_pipeline_parallelism", False):
       logical_partition_spec = (
@@ -2265,6 +2274,7 @@ class NNXDecoder(nnx.Module):
               model_mode,
               slot,
               previous_chunk,
+              olmo_v8_meta=olmo_v8_meta,
           )
         elif self.is_deepseek4:
           y = self._apply_deepseek4_scanned_blocks(
@@ -2358,14 +2368,26 @@ class NNXDecoder(nnx.Module):
               )
             # kv_caches list is updated in-place inside _apply_layers_sequentially
           else:
-            y, self.layers, _ = self._apply_layers_sequentially(
-                self.layers,
-                y,
-                *layer_args,
-                length=scan_length,
-                forced_routed_experts_scanned=forced_routed_experts_scanned,
-                **layer_kwargs,
-            )
+            shared_emo_root = None
+            if (
+                self.is_olmoe3
+                and getattr(cfg, "emo_resample_shared_across_layers", False)
+                and getattr(self, "rngs", None) is not None
+                and hasattr(self.rngs, "params")
+            ):
+              shared_emo_root = self.rngs.params.key[...]
+            emo_root_token = moe.EMO_SHARED_ROOT_KEY.set(shared_emo_root)
+            try:
+              y, self.layers, _ = self._apply_layers_sequentially(
+                  self.layers,
+                  y,
+                  *layer_args,
+                  length=scan_length,
+                  forced_routed_experts_scanned=forced_routed_experts_scanned,
+                  **layer_kwargs,
+              )
+            finally:
+              moe.EMO_SHARED_ROOT_KEY.reset(emo_root_token)
       else:
         prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
         dynamic_graph_init = bool(getattr(self, "disable_quant_stats_update", False))
@@ -2413,118 +2435,130 @@ class NNXDecoder(nnx.Module):
 
         checkpointed_fn = jax.checkpoint(pure_layer_fn, policy=policy, prevent_cse=prevent_cse)
 
-        for lyr in range(cfg.num_decoder_layers):
-          if self.is_deepseek:
-            if lyr < cfg.first_num_dense_layers:
-              layer = getattr(self, f"dense_layers_{lyr}", None)
-            else:
-              moe_idx = lyr - cfg.first_num_dense_layers
-              layer = getattr(self, f"moe_layers_{moe_idx}", None)
-          else:
-            layer = getattr(self, f"layers_{lyr}", None)
-            if layer is None and hasattr(self, "layers") and self.layers:
-              layer = self.layers[lyr]
-
-          if layer is None:
-            raise AttributeError(f"Could not locate decoder layer at index {lyr} in {self.__class__.__name__}")
-
-          graphdef, state = nnx.split(layer)
-          if kv_caches is not None:
-            if (
-                isinstance(kv_caches, dict)
-                and cfg.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
-                and cfg.attention
-                not in (
-                    "vllm_rpa",
-                    "vllm_batched_rpa",
-                )
-            ):
-              if (lyr + 1) % cfg.inhomogeneous_layer_cycle_interval == 0:
-                kv_cache = (
-                    kv_caches["key_cache"][lyr],
-                    kv_caches["value_cache"][lyr],
-                )
-              else:
-                kv_cache = None
-            elif isinstance(kv_caches, dict):
-              kv_cache = kv_caches.get(lyr, None)
-            else:
-              kv_cache = kv_caches[lyr]
-          else:
-            kv_cache = None
-
-          input_tokens = (
-              decoder_input_tokens if (cfg.engram_layers or cfg.decoder_block == DecoderBlockType.DEEPSEEK4) else None
-          )
-          if input_tokens is not None:
-            layer_kwargs["decoder_input_tokens"] = input_tokens
-
-          current_kwargs = dict(layer_kwargs)
-          if isinstance(attention_metadata, dict):
-            current_kwargs["attention_metadata"] = attention_metadata.get(f"layer.{lyr}", attention_metadata.get(lyr))
-
-          routed_experts = current_kwargs.pop("forced_routed_experts", None)
-          if routed_experts is not None:
-            # Every supported decoder_block is homogeneous-MoE, so the layer
-            # axis is just `lyr`.
-            if routed_experts.ndim not in (3, 4):
-              raise ValueError(
-                  "forced_routed_experts must be [batch, seq, top_k] (3D,"
-                  " broadcast to every layer) or [batch, seq, num_layers,"
-                  f" top_k] (4D, per-layer); got ndim={routed_experts.ndim}"
-                  f" with shape {routed_experts.shape}."
-              )
-            if routed_experts.ndim == 4 and routed_experts.shape[2] != cfg.num_decoder_layers:
-              # jnp clamps an out-of-range static index, so a short layer axis
-              # would silently replay the last slice on every later layer.
-              raise ValueError(
-                  "forced_routed_experts layer axis must equal"
-                  f" num_decoder_layers ({cfg.num_decoder_layers}); got"
-                  f" {routed_experts.shape[2]} from shape"
-                  f" {routed_experts.shape}."
-              )
-            current_kwargs["forced_routed_experts"] = (
-                routed_experts[:, :, lyr, :] if routed_experts.ndim == 4 else routed_experts
-            )
-
-          if cfg.remat_policy != "none":
-            y, kv_cache, new_state, new_graphdef = checkpointed_fn(graphdef, state, y, kv_cache, current_kwargs)
-          else:
-            y, kv_cache, new_state, new_graphdef = pure_layer_fn(graphdef, state, y, kv_cache, current_kwargs)
-
-          if dynamic_graph_init:
-            new_layer = nnx.merge(new_graphdef, new_state)
+        shared_emo_root = None
+        if (
+            self.is_olmoe3
+            and getattr(cfg, "emo_resample_shared_across_layers", False)
+            and getattr(self, "rngs", None) is not None
+            and hasattr(self.rngs, "params")
+        ):
+          shared_emo_root = self.rngs.params.key[...]
+        emo_root_token = moe.EMO_SHARED_ROOT_KEY.set(shared_emo_root)
+        try:
+          for lyr in range(cfg.num_decoder_layers):
             if self.is_deepseek:
               if lyr < cfg.first_num_dense_layers:
-                setattr(self, f"dense_layers_{lyr}", new_layer)
+                layer = getattr(self, f"dense_layers_{lyr}", None)
               else:
                 moe_idx = lyr - cfg.first_num_dense_layers
-                setattr(self, f"moe_layers_{moe_idx}", new_layer)
+                layer = getattr(self, f"moe_layers_{moe_idx}", None)
             else:
-              setattr(self, f"layers_{lyr}", new_layer)
-          else:
-            nnx.update(layer, new_state)
+              layer = getattr(self, f"layers_{lyr}", None)
+              if layer is None and hasattr(self, "layers") and self.layers:
+                layer = self.layers[lyr]
 
-          if kv_caches is not None and kv_cache is not None:
-            if (
-                isinstance(kv_caches, dict)
-                and cfg.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
-                and cfg.attention
-                not in (
-                    "vllm_rpa",
-                    "vllm_batched_rpa",
+            if layer is None:
+              raise AttributeError(f"Could not locate decoder layer at index {lyr} in {self.__class__.__name__}")
+
+            graphdef, state = nnx.split(layer)
+            if kv_caches is not None:
+              if (
+                  isinstance(kv_caches, dict)
+                  and cfg.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
+                  and cfg.attention
+                  not in (
+                      "vllm_rpa",
+                      "vllm_batched_rpa",
+                  )
+              ):
+                if (lyr + 1) % cfg.inhomogeneous_layer_cycle_interval == 0:
+                  kv_cache = (
+                      kv_caches["key_cache"][lyr],
+                      kv_caches["value_cache"][lyr],
+                  )
+                else:
+                  kv_cache = None
+              elif isinstance(kv_caches, dict):
+                kv_cache = kv_caches.get(lyr, None)
+              else:
+                kv_cache = kv_caches[lyr]
+            else:
+              kv_cache = None
+
+            input_tokens = (
+                decoder_input_tokens if (cfg.engram_layers or cfg.decoder_block == DecoderBlockType.DEEPSEEK4) else None
+            )
+            if input_tokens is not None:
+              layer_kwargs["decoder_input_tokens"] = input_tokens
+
+            current_kwargs = dict(layer_kwargs)
+            if isinstance(attention_metadata, dict):
+              current_kwargs["attention_metadata"] = attention_metadata.get(f"layer.{lyr}", attention_metadata.get(lyr))
+
+            routed_experts = current_kwargs.pop("forced_routed_experts", None)
+            if routed_experts is not None:
+              # Every supported decoder_block is homogeneous-MoE, so the layer
+              # axis is just `lyr`.
+              if routed_experts.ndim not in (3, 4):
+                raise ValueError(
+                    "forced_routed_experts must be [batch, seq, top_k] (3D,"
+                    " broadcast to every layer) or [batch, seq, num_layers,"
+                    f" top_k] (4D, per-layer); got ndim={routed_experts.ndim}"
+                    f" with shape {routed_experts.shape}."
                 )
-            ):
-              if (lyr + 1) % cfg.inhomogeneous_layer_cycle_interval == 0:
-                kv_caches["key_cache"][lyr] = kv_cache[0]
-                kv_caches["value_cache"][lyr] = kv_cache[1]
-            else:
-              kv_caches[lyr] = kv_cache
+              if routed_experts.ndim == 4 and routed_experts.shape[2] != cfg.num_decoder_layers:
+                # jnp clamps an out-of-range static index, so a short layer axis
+                # would silently replay the last slice on every later layer.
+                raise ValueError(
+                    "forced_routed_experts layer axis must equal"
+                    f" num_decoder_layers ({cfg.num_decoder_layers}); got"
+                    f" {routed_experts.shape[2]} from shape"
+                    f" {routed_experts.shape}."
+                )
+              current_kwargs["forced_routed_experts"] = (
+                  routed_experts[:, :, lyr, :] if routed_experts.ndim == 4 else routed_experts
+              )
 
-          if deepstack_visual_embeds is not None and lyr < len(deepstack_visual_embeds):
-            visual_embeds = deepstack_visual_embeds[lyr]
-            if bidirectional_mask is not None and visual_embeds is not None:
-              y = deepstack_process(y, bidirectional_mask, visual_embeds)
+            if cfg.remat_policy != "none":
+              y, kv_cache, new_state, new_graphdef = checkpointed_fn(graphdef, state, y, kv_cache, current_kwargs)
+            else:
+              y, kv_cache, new_state, new_graphdef = pure_layer_fn(graphdef, state, y, kv_cache, current_kwargs)
+
+            if dynamic_graph_init:
+              new_layer = nnx.merge(new_graphdef, new_state)
+              if self.is_deepseek:
+                if lyr < cfg.first_num_dense_layers:
+                  setattr(self, f"dense_layers_{lyr}", new_layer)
+                else:
+                  moe_idx = lyr - cfg.first_num_dense_layers
+                  setattr(self, f"moe_layers_{moe_idx}", new_layer)
+              else:
+                setattr(self, f"layers_{lyr}", new_layer)
+            else:
+              nnx.update(layer, new_state)
+
+            if kv_caches is not None and kv_cache is not None:
+              if (
+                  isinstance(kv_caches, dict)
+                  and cfg.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
+                  and cfg.attention
+                  not in (
+                      "vllm_rpa",
+                      "vllm_batched_rpa",
+                  )
+              ):
+                if (lyr + 1) % cfg.inhomogeneous_layer_cycle_interval == 0:
+                  kv_caches["key_cache"][lyr] = kv_cache[0]
+                  kv_caches["value_cache"][lyr] = kv_cache[1]
+              else:
+                kv_caches[lyr] = kv_cache
+
+            if deepstack_visual_embeds is not None and lyr < len(deepstack_visual_embeds):
+              visual_embeds = deepstack_visual_embeds[lyr]
+              if bidirectional_mask is not None and visual_embeds is not None:
+                y = deepstack_process(y, bidirectional_mask, visual_embeds)
+        finally:
+          moe.EMO_SHARED_ROOT_KEY.reset(emo_root_token)
 
     assert isinstance(y, jax.Array)
 
@@ -2617,34 +2651,51 @@ class NNXDecoder(nnx.Module):
       model_mode,
       slot=None,
       previous_chunk=None,
+      olmo_v8_meta=None,
   ):
     """Applies OLMoE3 scanned blocks: the unrolled first cycle, then the scanned remainder."""
     cfg = self.config
     layer_call_kwargs = {"previous_chunk": previous_chunk, "slot": slot}
+    if olmo_v8_meta is not None:
+      layer_call_kwargs["olmo_v8_meta"] = olmo_v8_meta
 
-    y, _ = self.layers_0(
-        y,
-        decoder_segment_ids,
-        decoder_positions,
-        deterministic,
-        model_mode,
-        **layer_call_kwargs,
-    )
-
-    num_scanned_cycles = cfg.num_decoder_layers // cfg.inhomogeneous_layer_cycle_interval - 1
-    if num_scanned_cycles > 0:
-      y, self.scanned_blocks, _ = self._apply_layers_sequentially(
-          self.scanned_blocks,
+    # Under scan_layers=True, OLMoE3ScannableBlock forks rngs per layer and nnx_scan splits across cycles.
+    # Expose the decoder's single un-forked root key so emo_resample_shared_across_layers draws identical
+    # document pool sizes across every MoE layer (layers_0 and all scanned_blocks cycles).
+    shared_emo_root = None
+    if (
+        getattr(cfg, "emo_resample_shared_across_layers", False)
+        and getattr(self, "rngs", None) is not None
+        and hasattr(self.rngs, "params")
+    ):
+      shared_emo_root = self.rngs.params.key[...]
+    emo_root_token = moe.EMO_SHARED_ROOT_KEY.set(shared_emo_root)
+    try:
+      y, _ = self.layers_0(
           y,
           decoder_segment_ids,
           decoder_positions,
           deterministic,
           model_mode,
-          length=num_scanned_cycles,
-          metadata_axis_name="scanned_blocks",
-          skip_block_remat=cfg.olmoe3_per_layer_remat,
           **layer_call_kwargs,
       )
+
+      num_scanned_cycles = cfg.num_decoder_layers // cfg.inhomogeneous_layer_cycle_interval - 1
+      if num_scanned_cycles > 0:
+        y, self.scanned_blocks, _ = self._apply_layers_sequentially(
+            self.scanned_blocks,
+            y,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            length=num_scanned_cycles,
+            metadata_axis_name="scanned_blocks",
+            skip_block_remat=cfg.olmoe3_per_layer_remat,
+            **layer_call_kwargs,
+        )
+    finally:
+      moe.EMO_SHARED_ROOT_KEY.reset(emo_root_token)
     return y
 
   def _apply_deepseek4_scanned_blocks(

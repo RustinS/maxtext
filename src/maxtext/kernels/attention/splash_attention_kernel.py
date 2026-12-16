@@ -68,6 +68,15 @@ class SegmentIds(NamedTuple):
   kv: jax.Array  # [kv_seq_len]
 
 
+class V8MaskIds(NamedTuple):
+  """Optional per-token OLMo-3.5 v8 bidirectional image-span and sibling-branch IDs."""
+
+  q_img: jax.Array | None  # [q_seq_len] int32 (>0 inside bidirectional image span, 0 text)
+  kv_img: jax.Array | None  # [kv_seq_len] int32
+  q_sub: jax.Array | None  # [q_seq_len] int32 (ATTEND_ALL=10000 prefix, 1..K sibling branches, 0 unbranched)
+  kv_sub: jax.Array | None  # [kv_seq_len] int32
+
+
 # Return type of SplashAttention function that implements the custom vjp rule.
 # `jax.Array` no residuals
 # `tuple[jax.Array, tuple[jax.Array,]]` # residuals,
@@ -78,6 +87,7 @@ SplashResidualsType = tuple[
     jax.Array,  # k
     jax.Array,  # v
     None | SegmentIds,  # segment_ids
+    None | V8MaskIds,  # extra_mask_ids
     jax.Array,  # out
     jax.Array,  # logsumexp
     None | mask_info_lib.MaskInfo,  # dq_mask_info
@@ -598,11 +608,32 @@ def _apply_mask_and_soft_cap(
     bq: int,
     k_in_lanes=True,
     mask_function=None,
+    q_img_ref=None,
+    kv_img_ref=None,
+    q_sub_ref=None,
+    kv_sub_ref=None,
 ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Applies the mask and soft cap to the logits."""
   assert mask_ref is None or q_sequence_ref is None
   assert (q_sequence_ref is None) == (mask_function is None)
 
+  def _load_id_pair(q_ref_i, kv_ref_i):
+    if k_in_lanes:
+      kv_v = kv_ref_i[:1, k_slice]  # [1, k_slice]
+      repeats, rem = divmod(kv_v.shape[1], NUM_LANES)
+      if rem:
+        raise NotImplementedError(f"block_kv must be a multiple of {NUM_LANES}")
+      q_v = jnp.tile(q_ref_i[:], (1, repeats))  # [bq, k_slice]
+    else:
+      assert bq == q_ref_i.shape[-1]
+      repeats, rem = divmod(bq, NUM_LANES)
+      if rem:
+        raise NotImplementedError(f"block_q must be a multiple of {NUM_LANES}")
+      kv_v = jnp.tile(kv_ref_i[k_slice, :], (1, repeats))  # [k_slice, bq]
+      q_v = q_ref_i[:1, :]  # [1, bq]
+    return q_v, kv_v
+
+  has_v8_extra = (q_img_ref is not None) or (q_sub_ref is not None)
   masks = []
   if mask_ref is not None:
     if k_in_lanes:
@@ -611,11 +642,12 @@ def _apply_mask_and_soft_cap(
       mask = mask_ref[k_slice, :]
 
     masks.append(jnp.bitwise_or(mask, jnp.broadcast_to(should_not_mask, mask.shape)))
-  if mask_function is not None:
+  if mask_function is not None or has_v8_extra:
     # Compute the mask using the given q_sequence indices.
     # KV indices are computed on the fly. This works because we only support Q
     # sequence sharding. If we wanted to compute Q indices too, then we would
     # need to keep into account the current shard along Q sequence.
+    assert q_sequence_ref is not None
 
     if k_in_lanes:
       assert q_sequence_ref.shape == (bq, NUM_LANES)  # pyrefly: ignore[missing-attribute]
@@ -635,25 +667,26 @@ def _apply_mask_and_soft_cap(
       q_sequence = jnp.broadcast_to(q_sequence, (k_slice.size, bq))
 
     assert q_sequence.shape == k_sequence.shape
-    computed_mask = mask_function(q_sequence, k_sequence)
-    if computed_mask.dtype != jnp.dtype(jnp.bool_):
-      raise ValueError("Mask function must return a boolean-valued array, but got:" f" {computed_mask.dtype}")
-    masks.append(computed_mask)
+    if has_v8_extra:
+      # Exact OLMo-3.5 v8 rule:
+      #   ((k <= q) | ((q_img > 0) & (q_img == kv_img))) & (q_sub <= kv_sub)
+      # (ANDed with q_segment_ids == kv_segment_ids below).
+      allow = k_sequence <= q_sequence
+      if q_img_ref is not None:
+        q_img, kv_img = _load_id_pair(q_img_ref, kv_img_ref)
+        allow = jnp.logical_or(allow, jnp.logical_and(q_img > 0, q_img == kv_img))
+      if q_sub_ref is not None:
+        q_sub, kv_sub = _load_id_pair(q_sub_ref, kv_sub_ref)
+        allow = jnp.logical_and(allow, q_sub <= kv_sub)
+      masks.append(allow)
+    else:
+      computed_mask = mask_function(q_sequence, k_sequence)
+      if computed_mask.dtype != jnp.dtype(jnp.bool_):
+        raise ValueError("Mask function must return a boolean-valued array, but got:" f" {computed_mask.dtype}")
+      masks.append(computed_mask)
 
   if q_segment_ids_ref is not None:
-    if k_in_lanes:
-      kv_ids = kv_segment_ids_ref[:1, k_slice]  # [1, k_slice]
-      repeats, rem = divmod(kv_ids.shape[1], NUM_LANES)
-      if rem:
-        raise NotImplementedError(f"block_kv must be a multiple of {NUM_LANES}")
-      q_ids = jnp.tile(q_segment_ids_ref[:], (1, repeats))  # [bq, bkv]
-    else:
-      assert bq == q_segment_ids_ref.shape[-1]
-      repeats, rem = divmod(bq, NUM_LANES)
-      if rem:
-        raise NotImplementedError(f"block_q must be a multiple of {NUM_LANES}")
-      kv_ids = jnp.tile(kv_segment_ids_ref[k_slice, :], (1, repeats))  # [k_slice, bq]
-      q_ids = q_segment_ids_ref[:1, :]  # [1, bq]
+    q_ids, kv_ids = _load_id_pair(q_segment_ids_ref, kv_segment_ids_ref)
     masks.append(q_ids == kv_ids)
 
   def cap_logits(logits):
@@ -685,6 +718,10 @@ def flash_attention_kernel(
     kv_segment_ids_ref,
     mask_ref,
     q_sequence_ref,
+    q_img_ref,
+    kv_img_ref,
+    q_sub_ref,
+    kv_sub_ref,
     # Outputs
     m_scratch_ref,
     l_scratch_ref,
@@ -762,6 +799,10 @@ def flash_attention_kernel(
         k_offset=global_kv_index * bkv + kv_compute_index * bkv_compute,
         bq=bq,
         mask_function=mask_function,
+        q_img_ref=q_img_ref,
+        kv_img_ref=kv_img_ref,
+        q_sub_ref=q_sub_ref,
+        kv_sub_ref=kv_sub_ref,
     )
 
     qk = apply_mask_and_soft_cap()
@@ -873,6 +914,7 @@ def _splash_attention_forward(
     mask_function: MaskFunctionType | None,
     attn_logits_soft_cap: float | None = None,
     interpret: bool = False,
+    extra_mask_ids: V8MaskIds | None = None,
 ) -> SplashCustomReturnType:
   """Forward pass for splash attention."""
   num_q_heads, q_seq_len, head_dim_qk = q.shape
@@ -1001,6 +1043,39 @@ def _splash_attention_forward(
     q_sequence = None
     in_specs.append(None)  # pyrefly: ignore[bad-argument-type]
 
+  q_img = kv_img = q_sub = kv_sub = None
+  if extra_mask_ids is not None and extra_mask_ids.q_img is not None:
+    if extra_mask_ids.kv_img is None:
+      raise ValueError("V8MaskIds.kv_img must be set when q_img is set.")
+    if extra_mask_ids.q_img.shape != (q_seq_len,) or extra_mask_ids.kv_img.shape != (kv_seq_len,):
+      raise ValueError(
+          f"Invalid V8MaskIds image_span shapes: q={extra_mask_ids.q_img.shape}, kv={extra_mask_ids.kv_img.shape}."
+      )
+    q_img = jax.lax.broadcast_in_dim(extra_mask_ids.q_img.astype(jnp.int32), (q_seq_len, NUM_LANES), (0,))
+    kv_img = jax.lax.broadcast_in_dim(extra_mask_ids.kv_img.astype(jnp.int32), (NUM_SUBLANES, kv_seq_len), (1,))
+    in_specs += [
+        pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
+        pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+    ]
+  else:
+    in_specs += [None, None]  # pyrefly: ignore[bad-argument-type]
+
+  if extra_mask_ids is not None and extra_mask_ids.q_sub is not None:
+    if extra_mask_ids.kv_sub is None:
+      raise ValueError("V8MaskIds.kv_sub must be set when q_sub is set.")
+    if extra_mask_ids.q_sub.shape != (q_seq_len,) or extra_mask_ids.kv_sub.shape != (kv_seq_len,):
+      raise ValueError(
+          f"Invalid V8MaskIds subsegment shapes: q={extra_mask_ids.q_sub.shape}, kv={extra_mask_ids.kv_sub.shape}."
+      )
+    q_sub = jax.lax.broadcast_in_dim(extra_mask_ids.q_sub.astype(jnp.int32), (q_seq_len, NUM_LANES), (0,))
+    kv_sub = jax.lax.broadcast_in_dim(extra_mask_ids.kv_sub.astype(jnp.int32), (NUM_SUBLANES, kv_seq_len), (1,))
+    in_specs += [
+        pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
+        pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+    ]
+  else:
+    in_specs += [None, None]  # pyrefly: ignore[bad-argument-type]
+
   num_scalar_prefetch = 3
 
   out_shapes = [
@@ -1084,6 +1159,10 @@ def _splash_attention_forward(
         kv_segment_ids,
         fwd_mask_info.partial_mask_blocks,
         q_sequence,
+        q_img,
+        kv_img,
+        q_sub,
+        kv_sub,
     )
 
   (
@@ -1107,7 +1186,7 @@ def _splash_attention_forward(
   return out
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14))
+@partial(jax.custom_vjp, nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15))
 def _splash_attention_custom(
     fwd_mask_info: mask_info_lib.MaskInfo,
     dq_mask_info: mask_info_lib.MaskInfo | None,
@@ -1116,6 +1195,7 @@ def _splash_attention_custom(
     k: jax.Array,
     v: jax.Array,
     segment_ids: SegmentIds | None,
+    extra_mask_ids: V8MaskIds | None,
     save_residuals: bool,
     mask_value: float,
     is_mqa: bool,
@@ -1151,6 +1231,7 @@ def _splash_attention_custom(
       mask_function=mask_function,
       attn_logits_soft_cap=attn_logits_soft_cap,
       interpret=interpret,
+      extra_mask_ids=extra_mask_ids,
   )
 
 
@@ -1162,6 +1243,7 @@ def _splash_attention_fwd(
     k: jax.Array,
     v: jax.Array,
     segment_ids: SegmentIds | None,
+    extra_mask_ids: V8MaskIds | None,
     save_residuals: bool,
     mask_value: float,
     is_mqa: bool,
@@ -1192,12 +1274,14 @@ def _splash_attention_fwd(
       mask_function=mask_function,
       attn_logits_soft_cap=attn_logits_soft_cap,
       interpret=interpret,
+      extra_mask_ids=extra_mask_ids,
   )
   return out, (
       q,
       k,
       v,
       segment_ids,
+      extra_mask_ids,
       out,
       logsumexp,
       dq_mask_info,
@@ -1221,6 +1305,10 @@ def _flash_attention_dq_kernel(
     di_ref,
     mask_ref,
     q_sequence_ref,
+    q_img_ref,
+    kv_img_ref,
+    q_sub_ref,
+    kv_sub_ref,
     # Outputs
     dq_scratch_ref,
     dq_ref,
@@ -1277,6 +1365,10 @@ def _flash_attention_dq_kernel(
         k_offset=global_kv_index * bkv,
         bq=bq,
         mask_function=mask_function,
+        q_img_ref=q_img_ref,
+        kv_img_ref=kv_img_ref,
+        q_sub_ref=q_sub_ref,
+        kv_sub_ref=kv_sub_ref,
     )
     p = jnp.exp(qk - logsumexp)  # pyrefly: ignore[unsupported-operation]
     dp_dims = NT_DIM_NUMBERS if v_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
@@ -1327,6 +1419,7 @@ def _splash_attention_bwd_dq(
     v_layout: QKVLayout,
     mask_function: MaskFunctionType | None,
     interpret: bool,
+    extra_mask_ids: V8MaskIds | None = None,
 ):
   """Backward pass for the DQ part of splash attention."""
   num_q_heads, q_seq_len, head_dim_qk = q.shape
@@ -1407,12 +1500,11 @@ def _splash_attention_bwd_dq(
     del h, j  # Unused.
     return i, 0
 
+  def kv_segment_ids_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+    next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
+    return 0, next_j
+
   if segment_ids is not None:
-
-    def kv_segment_ids_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
-      next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
-      return 0, next_j
-
     q_segment_spec = pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map)
     kv_segment_spec = pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map)
     q_segment_ids = jax.lax.broadcast_in_dim(segment_ids.q, (q_seq_len, NUM_LANES), (0,))
@@ -1457,6 +1549,26 @@ def _splash_attention_bwd_dq(
   else:
     q_sequence = None
     in_specs.append(None)
+
+  q_img = kv_img = q_sub = kv_sub = None
+  if extra_mask_ids is not None and extra_mask_ids.q_img is not None:
+    q_img = jax.lax.broadcast_in_dim(extra_mask_ids.q_img.astype(jnp.int32), (q_seq_len, NUM_LANES), (0,))
+    kv_img = jax.lax.broadcast_in_dim(extra_mask_ids.kv_img.astype(jnp.int32), (NUM_SUBLANES, kv_seq_len), (1,))
+    in_specs += [
+        pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
+        pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+    ]
+  else:
+    in_specs += [None, None]
+  if extra_mask_ids is not None and extra_mask_ids.q_sub is not None:
+    q_sub = jax.lax.broadcast_in_dim(extra_mask_ids.q_sub.astype(jnp.int32), (q_seq_len, NUM_LANES), (0,))
+    kv_sub = jax.lax.broadcast_in_dim(extra_mask_ids.kv_sub.astype(jnp.int32), (NUM_SUBLANES, kv_seq_len), (1,))
+    in_specs += [
+        pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
+        pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+    ]
+  else:
+    in_specs += [None, None]
 
   out_shapes = [
       jax.ShapeDtypeStruct((bq, head_dim_qk), jnp.float32),
@@ -1523,6 +1635,10 @@ def _splash_attention_bwd_dq(
         di,
         mask_info.partial_mask_blocks,
         q_sequence,
+        q_img,
+        kv_img,
+        q_sub,
+        kv_sub,
     )
   return dq
 
@@ -1543,6 +1659,10 @@ def _flash_attention_dkv_kernel(
     di_ref,
     mask_ref,
     q_sequence_ref,
+    q_img_ref,
+    kv_img_ref,
+    q_sub_ref,
+    kv_sub_ref,
     # Outputs
     dq_scratch_ref,
     dk_scratch_ref,
@@ -1641,6 +1761,10 @@ def _flash_attention_dkv_kernel(
         bq=bq,
         k_in_lanes=False,
         mask_function=mask_function,
+        q_img_ref=q_img_ref,
+        kv_img_ref=kv_img_ref,
+        q_sub_ref=q_sub_ref,
+        kv_sub_ref=kv_sub_ref,
     )
     p = jnp.exp(qk - logsumexp)
     dv = lax.dot(p.astype(do.dtype), do, preferred_element_type=jnp.float32)
@@ -1733,6 +1857,7 @@ def _splash_attention_bwd_dkv(
     v_layout: QKVLayout,
     mask_function: MaskFunctionType | None,
     interpret: bool,
+    extra_mask_ids: V8MaskIds | None = None,
 ):
   """Backward pass for the DKV part of splash attention."""
   num_q_heads, q_seq_len, head_dim_qk = q.shape
@@ -1908,11 +2033,10 @@ def _splash_attention_bwd_dkv(
     )
     return 0, next_i
 
+  def kv_segment_ids_index_map(kv_index, *_):
+    return kv_index, 0
+
   if segment_ids is not None:
-
-    def kv_segment_ids_index_map(kv_index, *_):
-      return kv_index, 0
-
     q_segment_spec = pl.BlockSpec((NUM_SUBLANES, bq), q_segment_ids_index_map)
     kv_segment_spec = pl.BlockSpec((bkv, NUM_LANES), kv_segment_ids_index_map)
     q_segment_ids = jax.lax.broadcast_in_dim(segment_ids.q, (NUM_SUBLANES, q_seq_len), (1,))
@@ -1975,6 +2099,26 @@ def _splash_attention_bwd_dkv(
   else:
     q_sequence = None
     in_specs.append(None)
+
+  q_img = kv_img = q_sub = kv_sub = None
+  if extra_mask_ids is not None and extra_mask_ids.q_img is not None:
+    q_img = jax.lax.broadcast_in_dim(extra_mask_ids.q_img.astype(jnp.int32), (NUM_SUBLANES, q_seq_len), (1,))
+    kv_img = jax.lax.broadcast_in_dim(extra_mask_ids.kv_img.astype(jnp.int32), (kv_seq_len, NUM_LANES), (0,))
+    in_specs += [
+        pl.BlockSpec((NUM_SUBLANES, bq), q_segment_ids_index_map),
+        pl.BlockSpec((bkv, NUM_LANES), kv_segment_ids_index_map),
+    ]
+  else:
+    in_specs += [None, None]
+  if extra_mask_ids is not None and extra_mask_ids.q_sub is not None:
+    q_sub = jax.lax.broadcast_in_dim(extra_mask_ids.q_sub.astype(jnp.int32), (NUM_SUBLANES, q_seq_len), (1,))
+    kv_sub = jax.lax.broadcast_in_dim(extra_mask_ids.kv_sub.astype(jnp.int32), (kv_seq_len, NUM_LANES), (0,))
+    in_specs += [
+        pl.BlockSpec((NUM_SUBLANES, bq), q_segment_ids_index_map),
+        pl.BlockSpec((bkv, NUM_LANES), kv_segment_ids_index_map),
+    ]
+  else:
+    in_specs += [None, None]
 
   out_shapes = [
       dq_scratch_shape,
@@ -2059,6 +2203,10 @@ def _splash_attention_bwd_dkv(
         di,
         mask_info.partial_mask_blocks,
         q_sequence,
+        q_img,
+        kv_img,
+        q_sub,
+        kv_sub,
     )
   if use_fused_bwd_kernel:
     assert dq_unreduced is not None
@@ -2087,7 +2235,8 @@ def _splash_attention_bwd(
     jax.Array,  # q
     jax.Array,  # k
     jax.Array,  # v
-    SegmentIds | None,  # segmend_ids
+    SegmentIds | None,  # segment_ids
+    V8MaskIds | None,  # extra_mask_ids
 ]:
   """Backward pass for splash attention."""
   del save_residuals, residual_checkpoint_name
@@ -2105,6 +2254,7 @@ def _splash_attention_bwd(
       k,
       v,
       segment_ids,
+      extra_mask_ids,
       o,
       logsumexp,
       dq_mask_info,
@@ -2134,6 +2284,7 @@ def _splash_attention_bwd(
       v_layout=block_sizes.v_layout,
       mask_function=mask_function,
       interpret=interpret,
+      extra_mask_ids=extra_mask_ids,
   )
   if not use_fused_bwd_kernel:
     assert dq is None
@@ -2156,6 +2307,7 @@ def _splash_attention_bwd(
         v_layout=block_sizes.v_layout,
         mask_function=mask_function,
         interpret=interpret,
+        extra_mask_ids=extra_mask_ids,
     )
   # Match the signature of the fwd function.
   assert dq is not None
@@ -2167,6 +2319,7 @@ def _splash_attention_bwd(
       dk,  # k
       dv,  # v
       None,  # segment_ids
+      None,  # extra_mask_ids
   )
 
 
@@ -2194,6 +2347,7 @@ def _splash_attention(
     k: jax.Array,
     v: jax.Array,
     segment_ids: SegmentIds | None = None,
+    extra_mask_ids: V8MaskIds | None = None,
     *,
     is_mqa: bool,
     block_sizes: BlockSizes | None,
@@ -2232,6 +2386,7 @@ def _splash_attention(
       k,
       v,
       segment_ids,
+      extra_mask_ids,
       mask_value=mask_value,
       is_mqa=is_mqa,
       block_sizes=block_sizes,
@@ -2265,6 +2420,7 @@ def _splash_attention_manual_fwd(
     v: jax.Array,
     segment_ids: SegmentIds | None = None,
     sinks: jax.Array | None = None,
+    extra_mask_ids: V8MaskIds | None = None,
     *,
     is_mqa: bool,
     block_sizes: BlockSizes | None,
@@ -2310,6 +2466,7 @@ def _splash_attention_manual_fwd(
       mask_function=mask_function,
       attn_logits_soft_cap=attn_logits_soft_cap,
       interpret=interpret,
+      extra_mask_ids=extra_mask_ids,
   )
   return out, logsumexp
 
@@ -2326,6 +2483,7 @@ def _splash_attention_manual_bwd(
     do: jax.Array,
     segment_ids: SegmentIds | None = None,
     sinks: jax.Array | None = None,
+    extra_mask_ids: V8MaskIds | None = None,
     *,
     is_mqa: bool,
     block_sizes: BlockSizes | None,
@@ -2343,12 +2501,13 @@ def _splash_attention_manual_bwd(
       k,
       v,
       segment_ids,
+      extra_mask_ids,
       out,
       logsumexp,
       dq_mask_info,
       dkv_mask_info,
   )
-  _, _, _, dq, dk, dv, _ = _splash_attention_bwd(
+  _, _, _, dq, dk, dv, _, _ = _splash_attention_bwd(
       save_residuals=save_residuals,
       mask_value=mask_value,
       is_mqa=is_mqa,

@@ -261,6 +261,10 @@ class PlaceHolderDataIterator:
         batch["loss_weights"] = np.zeros((batch_size, config.max_target_length), dtype=np.float32)
       if ds_type == "olmo_mm":
         batch["router_token_mask"] = np.zeros((batch_size, config.max_target_length), dtype=np.int32)
+        if bool(getattr(config, "olmo_bidirectional_image_attention", False)):
+          seq_len = int(config.max_target_length)
+          batch["image_span_ids"] = np.zeros((batch_size, seq_len), dtype=np.int32)
+          batch["ssmax_positions"] = np.zeros((batch_size, seq_len), dtype=np.int32)
 
     def infinite_iterator():
       while True:

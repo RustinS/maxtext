@@ -139,6 +139,9 @@ def vision_and_connector_shapes(
   c_mlp = int(connector_cfg.get("mlp_hidden_size") or (4 * c_emb))
   c_out = int(connector_cfg["output_dim"])
 
+  if bool(connector_cfg.get("pre_norm", False)):
+    shapes["connector.input_norm.weight"] = (c_in,)
+    shapes["connector.projector_input_norm.weight"] = (c_emb,)
   shapes.update({
       "connector.pooling.wq.weight": (c_q, c_in),
       "connector.pooling.wq.bias": (c_q,),
@@ -329,6 +332,8 @@ def _build_default_multimodal_config(
     vision_num_layers: int = 25,
     connector_mlp_hidden_size: int = 9728,
     image_patch_token_id: int = 100280,
+    connector_pre_norm: bool = False,
+    splice_before_embedding_norm: bool = False,
 ) -> Dict[str, Any]:
   vision_dict = {
       "name": "siglip",
@@ -364,6 +369,7 @@ def _build_default_multimodal_config(
       "pooling_attention_mask": True,
       "projector_type": "mlp",
       "mlp_hidden_size": connector_mlp_hidden_size,
+      "pre_norm": bool(connector_pre_norm),
       "initializer_range": 0.02,
       "dtype": "float32",
       "_CLASS_": "olmo_core.nn.vision.connector.VisionConnectorConfig",
@@ -380,6 +386,7 @@ def _build_default_multimodal_config(
           "vision": vision_dict,
           "connector": connector_dict,
           "image_patch_token_id": image_patch_token_id,
+          "splice_before_embedding_norm": bool(splice_before_embedding_norm),
           "vit_layers": [24, 18],
           "sync_vit_crops": True,
           "loss_chunk_size": 4096,
@@ -429,6 +436,7 @@ def build_bridge_vision_and_connector_state(
     hf_cache_dir: Optional[str] = DEFAULT_HF_CACHE_DIR,
     vision_num_layers: int = 25,
     connector_mlp_hidden_size: int = 9728,
+    connector_pre_norm: bool = False,
     seed: int = 6198,
     initializer_range: float = 0.02,
     skip_hf_download_for_test: bool = False,
@@ -465,8 +473,7 @@ def build_bridge_vision_and_connector_state(
         hf_vit.state_dict(), n_blocks=int(vision_num_layers)
     )
 
-  con_cfg = VisionConnectorConfig.from_vision_encoder(
-      vit_cfg,
+  con_kwargs: Dict[str, Any] = dict(
       output_dim=int(d_model),
       num_input_layers=2,
       pooling_type=ImagePoolingType.attention_meanq,
@@ -475,6 +482,9 @@ def build_bridge_vision_and_connector_state(
       mlp_hidden_size=int(connector_mlp_hidden_size),
       initializer_range=float(initializer_range),
   )
+  if connector_pre_norm:
+    con_kwargs["pre_norm"] = True
+  con_cfg = VisionConnectorConfig.from_vision_encoder(vit_cfg, **con_kwargs)
   with torch.random.fork_rng(devices=[]):
     torch.manual_seed(int(seed))
     pt_con = con_cfg.build(init_device="cpu")
@@ -547,6 +557,8 @@ def _save_maxtext_and_config(
     use_ocdbt: bool = False,
     use_zarr3: bool = False,
     checkpoint_storage_concurrent_gb: int = 2,
+    chunk_byte_size: Optional[int] = None,
+    per_expert_chunks: bool = False,
 ) -> None:
   from flax.training import train_state  # type: ignore
   from olmo_core.io import normalize_path  # type: ignore
@@ -567,14 +579,39 @@ def _save_maxtext_and_config(
     node[leaf] = arr
   gc.collect()
   validated_path = gcs_utils.mkdir_and_check_permissions(output_path)
+  default_chunk_bytes = (
+      int(chunk_byte_size)
+      if chunk_byte_size is not None
+      else (1024 * 1024 if per_expert_chunks else 256 * 1024 * 1024)
+  )
   ctx = checkpoint_context.build_context(
       use_ocdbt=use_ocdbt,
       use_zarr3=use_zarr3,
-      ocdbt_target_data_file_size_bytes=256 * 1024 * 1024,
+      ocdbt_target_data_file_size_bytes=default_chunk_bytes,
       checkpoint_storage_concurrent_gb=int(checkpoint_storage_concurrent_gb),
       enable_continuous_checkpointing=True,
       partial_load=True,
   )
+  if per_expert_chunks:
+    def _storage_options_creator(key, value):
+      leaf_name = str(getattr(key[-1], "key", key[-1])) if key else ""
+      is_routed_expert = (
+          isinstance(value, np.ndarray)
+          and value.ndim >= 3
+          and leaf_name in ("wi_0", "wi_1", "wo")
+          and any("moe_block" in str(k) for k in key)
+      )
+      if is_routed_expert:
+        one_expert_bytes = int(math.prod(value.shape[1:]) * value.dtype.itemsize)
+        return ocp_v1.options.ArrayOptions.Saving.StorageOptions(
+            chunk_byte_size=one_expert_bytes,
+            shard_axes=(0,),
+        )
+      return ocp_v1.options.ArrayOptions.Saving.StorageOptions(
+          chunk_byte_size=default_chunk_bytes,
+      )
+
+    ctx.array_options.saving.scoped_storage_options_creator = _storage_options_creator
   # Avoid 2x host RAM spike from Orbax NumpyHandler deepcopying multi-GB host arrays on synchronous save.
   ctx.memory.deepcopy_host_arrays = False
   ctx.memory.transfer_concurrent_bytes = int(checkpoint_storage_concurrent_gb) * 10**9
@@ -614,6 +651,8 @@ def convert_olmo_core_to_maxtext(
     validate: bool = True,
     use_ocdbt: bool = False,
     use_zarr3: bool = False,
+    chunk_byte_size: Optional[int] = None,
+    per_expert_chunks: bool = False,
 ) -> Dict[str, Any]:
   """Converts an OLMo-core text or multimodal DCP checkpoint into MaxText Orbax ``<output_path>/0/items``."""
   from olmo_core.nn.maxtext.checkpoint import (  # type: ignore
@@ -671,7 +710,13 @@ def convert_olmo_core_to_maxtext(
   mt_vis_params.clear()
   n_maxtext_leaves = len(mt_all)
   _save_maxtext_and_config(
-      output_path, mt_all, exp_cfg, use_ocdbt=use_ocdbt, use_zarr3=use_zarr3
+      output_path,
+      mt_all,
+      exp_cfg,
+      use_ocdbt=use_ocdbt,
+      use_zarr3=use_zarr3,
+      chunk_byte_size=chunk_byte_size,
+      per_expert_chunks=per_expert_chunks,
   )
   return {
       "mode": "olmo_core_to_maxtext",
@@ -697,6 +742,8 @@ def init_bridge_maxtext_checkpoint(
     hf_cache_dir: Optional[str] = DEFAULT_HF_CACHE_DIR,
     vision_num_layers: int = 25,
     connector_mlp_hidden_size: int = 9728,
+    connector_pre_norm: bool = False,
+    splice_before_embedding_norm: bool = False,
     image_token_ids: Sequence[int] = DEFAULT_IMAGE_TOKEN_IDS,
     seed: int = 6198,
     embedding_init_std: float = 0.02,
@@ -705,6 +752,8 @@ def init_bridge_maxtext_checkpoint(
     validate: bool = True,
     use_ocdbt: bool = False,
     use_zarr3: bool = False,
+    chunk_byte_size: Optional[int] = None,
+    per_expert_chunks: bool = False,
     skip_hf_download_for_test: bool = False,
 ) -> Dict[str, Any]:
   """Initializes a Stage 1 Bridge MaxText checkpoint from an OLMo-core or MaxText text checkpoint."""
@@ -783,6 +832,7 @@ def init_bridge_maxtext_checkpoint(
       hf_cache_dir=hf_cache_dir,
       vision_num_layers=vision_num_layers,
       connector_mlp_hidden_size=connector_mlp_hidden_size,
+      connector_pre_norm=connector_pre_norm,
       seed=seed,
       skip_hf_download_for_test=skip_hf_download_for_test,
   )
@@ -804,13 +854,21 @@ def init_bridge_maxtext_checkpoint(
       vision_num_layers=vision_num_layers,
       connector_mlp_hidden_size=connector_mlp_hidden_size,
       image_patch_token_id=int(image_token_ids[2]) if len(image_token_ids) > 2 else 100280,
+      connector_pre_norm=connector_pre_norm,
+      splice_before_embedding_norm=splice_before_embedding_norm,
   )
   mt_all = mt_lm_params
   mt_all.update(mt_vis_params)
   mt_vis_params.clear()
   n_maxtext_leaves = len(mt_all)
   _save_maxtext_and_config(
-      output_path, mt_all, mm_exp_cfg, use_ocdbt=use_ocdbt, use_zarr3=use_zarr3
+      output_path,
+      mt_all,
+      mm_exp_cfg,
+      use_ocdbt=use_ocdbt,
+      use_zarr3=use_zarr3,
+      chunk_byte_size=chunk_byte_size,
+      per_expert_chunks=per_expert_chunks,
   )
   return {
       "mode": "bridge_init",
@@ -929,6 +987,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
   parser.add_argument("--hf_cache_dir", default=DEFAULT_HF_CACHE_DIR)
   parser.add_argument("--vision_num_layers", type=int, default=25)
   parser.add_argument("--connector_mlp_hidden_size", type=int, default=9728)
+  parser.add_argument("--connector_pre_norm", type=_parse_bool, default=False)
+  parser.add_argument("--splice_before_embedding_norm", type=_parse_bool, default=False)
   parser.add_argument(
       "--image_token_ids",
       default=",".join(str(i) for i in DEFAULT_IMAGE_TOKEN_IDS),
@@ -941,6 +1001,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
   parser.add_argument("--validate", type=_parse_bool, default=True)
   parser.add_argument("--use_ocdbt", type=_parse_bool, default=False)
   parser.add_argument("--use_zarr3", type=_parse_bool, default=False)
+  parser.add_argument(
+      "--chunk_byte_size",
+      type=int,
+      default=None,
+      help="Per-array Zarr/OCDBT target chunk size in bytes (default: 1 MiB if --per_expert_chunks else 256 MiB).",
+  )
+  parser.add_argument(
+      "--per_expert_chunks",
+      type=_parse_bool,
+      default=False,
+      help="Store each routed MoE expert (moe_block/{wi_0,wi_1,wo}) as one chunk per expert on axis 0 for zero over-read on multi-host TPUs.",
+  )
   parser.add_argument("--save_overwrite", type=_parse_bool, default=True)
   args = parser.parse_args(argv)
 
@@ -957,6 +1029,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         validate=args.validate,
         use_ocdbt=args.use_ocdbt,
         use_zarr3=args.use_zarr3,
+        chunk_byte_size=args.chunk_byte_size,
+        per_expert_chunks=args.per_expert_chunks,
     )
   elif args.mode == "bridge_init":
     ids = [int(x.strip()) for x in args.image_token_ids.split(",") if x.strip()]
@@ -970,6 +1044,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         hf_cache_dir=args.hf_cache_dir,
         vision_num_layers=args.vision_num_layers,
         connector_mlp_hidden_size=args.connector_mlp_hidden_size,
+        connector_pre_norm=args.connector_pre_norm,
+        splice_before_embedding_norm=args.splice_before_embedding_norm,
         image_token_ids=ids,
         seed=args.seed,
         embedding_init_std=args.embedding_init_std,
@@ -978,6 +1054,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         validate=args.validate,
         use_ocdbt=args.use_ocdbt,
         use_zarr3=args.use_zarr3,
+        chunk_byte_size=args.chunk_byte_size,
+        per_expert_chunks=args.per_expert_chunks,
     )
   else:
     if not args.maxtext_items_path:

@@ -558,6 +558,66 @@ def _tensor_to_numpy(arr: Any, dtype: Any) -> np.ndarray:
   return np.asarray(arr, dtype=dtype)
 
 
+_LOW_RES_IM_START_ID = 100282
+_BIDIR_IMAGE_ATTN_KEYS = ("image_span_ids", "ssmax_positions")
+
+
+def build_bidir_image_attention_metadata(
+    raw_in: Optional[np.ndarray],
+    raw_doc: np.ndarray,
+    raw_tok_type: Optional[np.ndarray],
+    doc_rel_pos: np.ndarray,
+    *,
+    valid_token: Optional[np.ndarray] = None,
+    low_res_im_start_id: Optional[int] = _LOW_RES_IM_START_ID,
+) -> dict[str, np.ndarray]:
+  """Compute exact OLMo-3.5 v8 per-image bidirectional attention span IDs and SSMax positions.
+
+  Emits 2 ``[B, S]`` ``int32`` arrays on both text and image rows:
+  - ``image_span_ids``: all zeros on text rows; on image tokens (``token_type_ids != 0``),
+    1-based contiguous span IDs splitting on text->image transitions, document boundaries
+    (``raw_doc[:, 1:] != raw_doc[:, :-1]``), and ``<low_res_im_start>`` (``100282``) so even
+    back-to-back images without intervening text never merge into one bidirectional span.
+  - ``ssmax_positions``: ``doc_rel_pos`` on text/non-image tokens, and
+    ``max_{j in span(i)} doc_rel_pos[j]`` on image span tokens (exact parity with v8
+    ``OLMo-core`` and ``olmo-eval``).
+  """
+  bsz, seq_len = raw_doc.shape
+  tok_type_in = (
+      raw_tok_type.astype(np.int64, copy=False)
+      if raw_tok_type is not None
+      else np.zeros((bsz, seq_len), dtype=np.int64)
+  )
+  is_img = tok_type_in != 0
+  if valid_token is not None:
+    is_img = is_img & valid_token
+
+  starts = is_img.copy()
+  if seq_len > 1:
+    same_run = is_img[:, 1:] & is_img[:, :-1] & (raw_doc[:, 1:] == raw_doc[:, :-1])
+    starts[:, 1:] = is_img[:, 1:] & (~same_run)
+  if low_res_im_start_id is not None and raw_in is not None:
+    starts = starts | (is_img & (raw_in == int(low_res_im_start_id)))
+  span_ids = np.cumsum(starts.astype(np.int32), axis=1, dtype=np.int32)
+  image_span_ids = np.where(is_img, span_ids, np.int32(0)).astype(np.int32)
+
+  ssmax_positions = doc_rel_pos.astype(np.int32, copy=True)
+  if np.any(image_span_ids > 0):
+    for b in range(bsz):
+      spans_b = image_span_ids[b]
+      max_span = int(spans_b.max())
+      if max_span > 0:
+        span_max = np.zeros(max_span + 1, dtype=np.int32)
+        np.maximum.at(span_max, spans_b, ssmax_positions[b])
+        is_img_b = spans_b > 0
+        ssmax_positions[b, is_img_b] = span_max[spans_b[is_img_b]]
+
+  return {
+      "image_span_ids": image_span_ids,
+      "ssmax_positions": ssmax_positions,
+  }
+
+
 def olmo_core_batch_to_maxtext_batch(
     batch: dict[str, Any],
     *,
@@ -573,6 +633,8 @@ def olmo_core_batch_to_maxtext_batch(
     pad_token_id: int = 100277,
     use_loss_weights: bool = True,
     include_router_token_mask: bool = True,
+    include_bidir_image_attention: bool = False,
+    include_v8_masking: bool = False,
 ) -> dict[str, np.ndarray]:
   """Convert an ``OLMo-core`` multimodal collator/loader batch into an exact MaxText training batch.
 
@@ -616,6 +678,10 @@ def olmo_core_batch_to_maxtext_batch(
   else:
     raw_lm = (raw_labels >= 0).astype(np.float32)
 
+  raw_tok_type = (
+      _tensor_to_numpy(batch["token_type_ids"], np.int64) if batch.get("token_type_ids") is not None else None
+  )
+
   if seq_in < target_seq:
     pad_len = target_seq - seq_in
     raw_in = np.pad(raw_in, ((0, 0), (0, pad_len)), constant_values=np.int32(pad_token_id))
@@ -623,6 +689,8 @@ def olmo_core_batch_to_maxtext_batch(
     raw_rtm = np.pad(raw_rtm, ((0, 0), (0, pad_len)), constant_values=False)
     raw_doc = np.pad(raw_doc, ((0, 0), (0, pad_len)), constant_values=np.int64(-1))
     raw_lm = np.pad(raw_lm, ((0, 0), (0, pad_len)), constant_values=np.float32(0.0))
+    if raw_tok_type is not None:
+      raw_tok_type = np.pad(raw_tok_type, ((0, 0), (0, pad_len)), constant_values=np.int64(0))
 
   if int(padding_input_token_id) >= 0:
     inputs = np.where(raw_rtm, raw_in, np.int32(padding_input_token_id)).astype(np.int32, copy=False)
@@ -635,9 +703,10 @@ def olmo_core_batch_to_maxtext_batch(
   inputs_segmentation = np.cumsum(run_change, axis=1, dtype=np.int32)
 
   pos_base = np.broadcast_to(np.arange(target_seq, dtype=np.int32)[None, :], (bsz, target_seq))
+  seg_start_idx = np.maximum.accumulate(np.where(run_change != 0, pos_base, 0), axis=1).astype(np.int32)
+  doc_rel_pos = (pos_base - seg_start_idx).astype(np.int32)
   if reset_positions_on_segment:
-    seg_start_idx = np.maximum.accumulate(np.where(run_change != 0, pos_base, 0), axis=1).astype(np.int32)
-    positions = (pos_base - seg_start_idx).astype(np.int32)
+    positions = doc_rel_pos
   else:
     positions = pos_base.copy()
 
@@ -738,6 +807,16 @@ def olmo_core_batch_to_maxtext_batch(
     out["loss_weights"] = (np.maximum(raw_lm, 0.0) * valid_token.astype(np.float32)).astype(np.float32)
   if include_router_token_mask:
     out["router_token_mask"] = valid_token.astype(np.int32)
+  if include_bidir_image_attention or include_v8_masking:
+    out.update(
+        build_bidir_image_attention_metadata(
+            raw_in=raw_in,
+            raw_doc=raw_doc,
+            raw_tok_type=raw_tok_type,
+            doc_rel_pos=doc_rel_pos,
+            valid_token=valid_token,
+        )
+    )
   return out
 
 
@@ -796,6 +875,9 @@ def save_maxtext_batch_npz(
     payload["loss_weights"] = np.asarray(batch["loss_weights"], dtype=np.float32)
   if "router_token_mask" in batch and batch["router_token_mask"] is not None:
     payload["router_token_mask"] = np.asarray(batch["router_token_mask"], dtype=np.int32)
+  for k in _BIDIR_IMAGE_ATTN_KEYS:
+    if k in batch and batch[k] is not None:
+      payload[k] = np.asarray(batch[k], dtype=np.int32)
   if metadata is not None:
     payload["metadata_json"] = np.asarray(json.dumps(metadata))
 
@@ -913,6 +995,7 @@ def _try_load_maxtext_batch_npz_seekable(
     sl: slice,
     use_loss_weights: bool,
     include_router_token_mask: bool,
+    include_bidir_image_attention: bool = False,
 ) -> Optional[dict[str, np.ndarray]]:
   """Fast byte-range reader for uncompressed ``.npz`` archives (avoids full-file download when slicing rows)."""
   if sl.step not in (None, 1):
@@ -1027,6 +1110,19 @@ def _try_load_maxtext_batch_npz_seekable(
           out["router_token_mask"] = np.asarray(rtm_raw, dtype=np.int32)
         else:
           out["router_token_mask"] = np.ones((bsz, seq_len), dtype=np.int32)
+      if include_bidir_image_attention:
+        defaults = {
+            "image_span_ids": np.zeros((bsz, seq_len), dtype=np.int32),
+            "ssmax_positions": out["inputs_position"],
+        }
+        for k in _BIDIR_IMAGE_ATTN_KEYS:
+          if f"{k}.npy" in zf.NameToInfo:
+            arr_raw = _read_contiguous_npy_rows(zf, raw_f, k, r_start, r_stop)
+            if arr_raw is None:
+              return None
+            out[k] = np.asarray(arr_raw, dtype=np.int32)
+          else:
+            out[k] = defaults[k]
       return out
   except ValueError:
     raise
@@ -1045,6 +1141,7 @@ def load_maxtext_batch_npz(
     row_slice: Optional[slice] = None,
     use_loss_weights: bool = True,
     include_router_token_mask: bool = True,
+    include_bidir_image_attention: bool = False,
 ) -> dict[str, np.ndarray]:
   """Load a pre-exported ``.npz`` batch from local disk or GCS and pad vision arrays to config caps."""
   sl = row_slice if row_slice is not None else slice(None)
@@ -1059,6 +1156,7 @@ def load_maxtext_batch_npz(
       sl=sl,
       use_loss_weights=use_loss_weights,
       include_router_token_mask=include_router_token_mask,
+      include_bidir_image_attention=include_bidir_image_attention,
   )
   if fast_loaded is not None:
     return fast_loaded
@@ -1139,6 +1237,16 @@ def load_maxtext_batch_npz(
         out["router_token_mask"] = np.asarray(z["router_token_mask"][sl], dtype=np.int32)
       else:
         out["router_token_mask"] = np.ones((bsz, seq_len), dtype=np.int32)
+    if include_bidir_image_attention:
+      defaults = {
+          "image_span_ids": np.zeros((bsz, seq_len), dtype=np.int32),
+          "ssmax_positions": out["inputs_position"],
+      }
+      for k in _BIDIR_IMAGE_ATTN_KEYS:
+        if k in z:
+          out[k] = np.asarray(z[k][sl], dtype=np.int32)
+        else:
+          out[k] = defaults[k]
   return out
 
 
@@ -1387,6 +1495,8 @@ def host_loaded_global_rows(global_mesh, global_batch_size_to_load: int, max_tar
 class _PreExportedNpzHostLoader:
   """Per-host iterable yielding slices of pre-exported ``batch_XXXXX.npz`` global batches."""
 
+  _include_bidir_image_attention: bool = False
+
   def __init__(
       self,
       *,
@@ -1399,6 +1509,7 @@ class _PreExportedNpzHostLoader:
       dtype_mm: Any,
       use_loss_weights: bool,
       initial_batch_step: int = 0,
+      include_bidir_image_attention: bool = False,
   ):
     root = epath.Path(batches_dir)
     if not root.exists():
@@ -1412,6 +1523,7 @@ class _PreExportedNpzHostLoader:
     self._max_pooled = int(max_pooled_patches_per_seq)
     self._dtype_mm = dtype_mm
     self._use_loss_weights = bool(use_loss_weights)
+    self._include_bidir_image_attention = bool(include_bidir_image_attention)
     self._step = int(initial_batch_step)
     self._shard_count = int(shard_count)
     self._per_host_batch = int(per_host_batch)
@@ -1435,6 +1547,7 @@ class _PreExportedNpzHostLoader:
         row_slice=self._row_slice,
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
+        include_bidir_image_attention=self._include_bidir_image_attention,
     )
     if batch["inputs"].shape[0] != self._per_host_batch:
       raise ValueError(
@@ -1448,6 +1561,8 @@ class _PreExportedNpzHostLoader:
 
 class _LiveMixtureHostLoader:
   """Per-host iterable wrapping ``OLMo-core`` ``MixtureDataLoader`` and converting batches on the fly."""
+
+  _include_bidir_image_attention: bool = False
 
   def __init__(
       self,
@@ -1479,6 +1594,7 @@ class _LiveMixtureHostLoader:
       batch_prefetch_depth: Optional[int] = None,
       prefetch_max_in_flight: Optional[int] = None,
       pack_buffer_size: Optional[int] = None,
+      include_bidir_image_attention: bool = False,
   ):
     # olmo_mm_batch_hash_steps: log OLMo-core batch hashes of this rank's batches 1..batch_hash_steps.
     self._rank = int(shard_index)
@@ -1520,6 +1636,7 @@ class _LiveMixtureHostLoader:
     self._dtype_mm = dtype_mm
     self._reset_positions = bool(reset_positions_on_segment)
     self._use_loss_weights = bool(use_loss_weights)
+    self._include_bidir_image_attention = bool(include_bidir_image_attention)
 
     self._iter = iter(self._loader)
     for _ in range(int(initial_batch_step)):
@@ -1555,6 +1672,7 @@ class _LiveMixtureHostLoader:
         padding_input_token_id=self._padding_input_token_id,
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
+        include_bidir_image_attention=self._include_bidir_image_attention,
     )
     if self._row_slice is not None:
       rank_rows = next(iter(out.values())).shape[0]
@@ -1573,6 +1691,8 @@ class _ProducerNpzHostLoader:
   with 64 workers). Each step reads one file per rank (the next step's on a thread, so the reads overlap the
   step), concatenates them in rank order and deletes them. ``OLMO_MM_PRODUCER=1`` selects this loader."""
 
+  _include_bidir_image_attention: bool = False
+
   def __init__(
       self,
       *,
@@ -1582,6 +1702,7 @@ class _ProducerNpzHostLoader:
       max_pooled_patches_per_seq: int,
       dtype_mm: Any,
       use_loss_weights: bool,
+      include_bidir_image_attention: bool = False,
   ):
     import concurrent.futures  # pylint: disable=import-outside-toplevel
     import subprocess  # pylint: disable=import-outside-toplevel
@@ -1618,6 +1739,7 @@ class _ProducerNpzHostLoader:
     self._max_pooled = int(max_pooled_patches_per_seq)
     self._dtype_mm = dtype_mm
     self._use_loss_weights = bool(use_loss_weights)
+    self._include_bidir_image_attention = bool(include_bidir_image_attention)
     self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     self._pending = None
 
@@ -1644,6 +1766,7 @@ class _ProducerNpzHostLoader:
         row_slice=None,
         use_loss_weights=self._use_loss_weights,
         include_router_token_mask=True,
+        include_bidir_image_attention=self._include_bidir_image_attention,
     )
     os.remove(path)
     return batch
@@ -2043,6 +2166,7 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
     raise FileNotFoundError(f"OLMO_MM_TEXT_NPZ_DIR: the run needs files up to step{last_file:05d}.npz")
   local_rows = host_loaded_global_rows(global_mesh, global_load, config.max_target_length)
   use_loss_weights = bool(getattr(config, "olmo_use_loss_weights", False))
+  include_bidir_image_attention = bool(getattr(config, "olmo_bidirectional_image_attention", False))
   # One padding input id for text and image rows in both arms (the image mixture's train_module value, else EOS).
   padding_input_token_id = int(getattr(config, "olmo_mm_padding_input_token_id", -1))
   if padding_input_token_id < 0:
@@ -2059,6 +2183,7 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
       padding_input_token_id=padding_input_token_id,
       use_loss_weights=use_loss_weights,
       include_router_token_mask=True,
+      include_bidir_image_attention=include_bidir_image_attention,
   )
   cfg_path = resolve_olmo_mm_config_path((getattr(config, "olmo_mm_config_path", "") or "").strip())
   image_loader_for_rank = None
@@ -2099,6 +2224,7 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
           initial_batch_step=consumed,
           dataset=dataset,
           batch_hash_steps=int(getattr(config, "olmo_mm_batch_hash_steps", 0) or 0),
+          include_bidir_image_attention=include_bidir_image_attention,
       )
 
   next_step = int(resumed_step) + int(os.environ.get("OLMO_MM_RESUME_STEP_OFFSET", "0") or 0) + 1
@@ -2140,6 +2266,7 @@ def _make_mm_loader_for_host(
 
   n_crops, n_pooled, n_patches, patch_dim, pool_size = _resolve_vision_caps(config)
   use_loss_weights = bool(getattr(config, "olmo_use_loss_weights", False))
+  include_bidir_image_attention = bool(getattr(config, "olmo_bidirectional_image_attention", False))
   resumed_step = 0 if is_eval else _detect_resumed_step(config)
   batch_hash_steps = 0 if is_eval else int(getattr(config, "olmo_mm_batch_hash_steps", 0) or 0)
 
@@ -2179,6 +2306,7 @@ def _make_mm_loader_for_host(
         dtype_mm=config.dtype_mm,
         use_loss_weights=use_loss_weights,
         initial_batch_step=resumed_step,
+        include_bidir_image_attention=include_bidir_image_attention,
     )
 
   if not cfg_path:
@@ -2237,6 +2365,7 @@ def _make_mm_loader_for_host(
             initial_batch_step=resumed_step,
             dataset=dataset,
             batch_hash_steps=batch_hash_steps,
+            include_bidir_image_attention=include_bidir_image_attention,
         )
         for rank in ranks
     }
@@ -2306,6 +2435,7 @@ def _make_mm_loader_for_host(
       seed_offset=0x1F1F1F1F if is_eval else 0,
       initial_batch_step=resumed_step,
       batch_hash_steps=batch_hash_steps,
+      include_bidir_image_attention=include_bidir_image_attention,
     )
 
   if os.environ.get("OLMO_MM_PRODUCER", "0") == "1":
@@ -2350,6 +2480,7 @@ def _make_mm_loader_for_host(
             row_slice=[row_slice.start, row_slice.stop] if row_slice is not None else None,
             # MM-BATCH-HASH lines are written by the producer process (same stdout as the trainer's).
             batch_hash_steps=batch_hash_steps,
+            include_bidir_image_attention=include_bidir_image_attention,
         ),
     }
     max_logging.log(
@@ -2363,6 +2494,7 @@ def _make_mm_loader_for_host(
         max_pooled_patches_per_seq=n_pooled,
         dtype_mm=config.dtype_mm,
         use_loss_weights=use_loss_weights,
+        include_bidir_image_attention=include_bidir_image_attention,
     )
   if host_ranks is None:
     return build_live(shard_index)

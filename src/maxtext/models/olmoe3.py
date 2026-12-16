@@ -81,6 +81,12 @@ _KDA_NORM_EPS = 1e-5
 _INIT_STD = 0.02
 _ROUTER_Z_LOSS_WEIGHT = 1e-5
 
+
+def emo_pool_probe_width(config):
+  """emo_pool_probe's values per MoE layer: the document share of each pool choice, the fraction of tokens whose kept
+  expert count differs from their document's drawn pool, and a 24-bit fingerprint of the drawn table."""
+  return len(config.emo_document_expert_pool_choices or ()) + 2 if getattr(config, "emo_pool_probe", False) else 0
+
 # Set while tracing an eval program that should route on the EMO eval pool. MaxText calls the model the same way in
 # train and eval steps (and enable_dropout is off in training too), so the eval step says so explicitly.
 _EMO_EVAL_POOLS = contextvars.ContextVar("olmoe3_emo_eval_pools", default=False)
@@ -1649,7 +1655,11 @@ class OLMoE3Attention(nnx.Module):
       model_mode,
       kv_cache=None,
       attention_metadata=None,
+      olmo_v8_meta=None,
   ):
+    ssmax_positions = olmo_v8_meta.get("ssmax_positions") if olmo_v8_meta is not None else None
+    image_span_ids = olmo_v8_meta.get("image_span_ids") if olmo_v8_meta is not None else None
+    subsegment_ids = olmo_v8_meta.get("subsegment_ids") if olmo_v8_meta is not None else None
     return self.attention(
         inputs_q=inputs,
         inputs_kv=inputs,
@@ -1659,6 +1669,9 @@ class OLMoE3Attention(nnx.Module):
         model_mode=model_mode,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
+        ssmax_positions=ssmax_positions,
+        image_span_ids=image_span_ids,
+        subsegment_ids=subsegment_ids,
     )
 
 
@@ -1817,6 +1830,9 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
     sample_pools = rngs is not None and cfg.model_call_mode != "inference" and not _EMO_EVAL_POOLS.get()
     if sample_pools:
       rng = rngs.params() if hasattr(rngs, "params") and callable(getattr(rngs, "params")) else rngs
+      batch_axes = moe.EMO_BATCH_SHARD_AXES.get()
+      if batch_axes:
+        rng = jax.random.fold_in(rng, jax.lax.axis_index(batch_axes))
       if cp_size > 1:
         rng = jax.random.fold_in(rng, cp_idx)
       if cfg.emo_document_expert_pool_choices:
@@ -1833,8 +1849,10 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
       # One draw per document: every token reads the draw at its document start.
       pool = jnp.take_along_axis(draws, start, axis=1)
     else:
+      draws = None
       pool = jnp.full((batch, seq_len), cfg.emo_eval_document_expert_pool, dtype=jnp.int32)
 
+    has_prefix = None
     if cp_size > 1:
       # Propagate document score totals and sampled pool sizes across sequence-sharded (CP) boundaries.
       # Only O(CP * batch * num_experts) boundary summaries are gathered (~32 KB at CP=32, E=256).
@@ -1891,7 +1909,54 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
       order = jnp.argsort(-document_scores, axis=-1)
       rank = jnp.argsort(order, axis=-1)
       keep = rank < pool[..., None]
+    probe = moe.EMO_POOL_PROBE.get()
+    if probe is not None and draws is not None and cfg.emo_document_expert_pool_choices:
+      is_doc_start = is_first
+      if has_prefix is not None:
+        is_doc_start = is_doc_start & ~((positions == 0)[None, :] & has_prefix[:, None])
+      probe.append(self._emo_pool_probe_stats(draws, pool, keep, is_doc_start, seq_axes))
     return jnp.where(keep, gate_logits, -jnp.inf)
+
+  def _emo_pool_probe_stats(self, draws, pool, keep, is_doc_start, seq_axes=()):
+    """emo_pool_probe: [share of documents at each pool choice, fraction of tokens with kept experts != pool,
+    fingerprint], over the whole batch (summed over batch and sequence shard axes inside the routed MoE's shard_map).
+
+    The fingerprint hashes the whole drawn table in integer arithmetic: the wrapping uint32 sum of a hash of each
+    entry's (shard, row, position) times its choice index + 1, top 24 bits as a fraction in [0, 1). It is
+    data-independent and exact, so it repeats iff a layer reuses another layer's or an earlier update's table,
+    and two different tables collide with probability ~2^-24."""
+    choices = jnp.asarray(self.config.emo_document_expert_pool_choices, dtype=jnp.int32)
+    batch, seq_len = draws.shape
+    batch_axes = moe.EMO_BATCH_SHARD_AXES.get()
+    axes = tuple(dict.fromkeys((*batch_axes, *(seq_axes or ()))))
+    shard = jax.lax.axis_index(axes) if axes else 0
+    idx = (
+        jnp.asarray(shard, jnp.uint32) * jnp.uint32(batch * seq_len)
+        + jnp.arange(batch * seq_len, dtype=jnp.uint32).reshape(batch, seq_len)
+    )
+    h = idx * jnp.uint32(2654435761)
+    h = (h ^ (h >> 16)) * jnp.uint32(0x45D9F3B)
+    h = h ^ (h >> 16)
+    code = jnp.argmax(draws[..., None] == choices, axis=-1).astype(jnp.uint32) + jnp.uint32(1)
+    fp = jnp.sum(jax.lax.stop_gradient(h * code), dtype=jnp.uint32)
+    first = is_doc_start.astype(jnp.float32)
+    kept = jnp.sum(keep, axis=-1)
+    mismatch = (kept != pool).astype(jnp.float32)
+    valid_tokens = jnp.asarray(batch * seq_len, jnp.float32)
+    sums = jnp.concatenate([
+        jnp.sum(first[..., None] * (pool[..., None] == choices).astype(jnp.float32), axis=(0, 1)),  # docs per choice
+        jnp.sum(first)[None],
+        jnp.sum(mismatch)[None],
+        valid_tokens[None],
+    ])
+    sums = jax.lax.stop_gradient(sums)
+    if axes:
+      sums = jax.lax.psum(sums, axes)
+      fp = jax.lax.psum(fp, axes)
+    k = choices.shape[0]
+    docs, tokens = jnp.maximum(sums[k], 1.0), jnp.maximum(sums[k + 2], 1.0)
+    fingerprint = (fp >> 8).astype(jnp.float32) / float(1 << 24)
+    return jnp.concatenate([sums[:k] / docs, (sums[k + 1] / tokens)[None], fingerprint[None]])
 
   @staticmethod
   def _emo_keep_by_threshold(scores, pool, bisect=False):
@@ -1967,7 +2032,13 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
           lambda _: (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32)),
           top_k,
       )
-    return jnp.stack([lb, local_imbalance, global_imbalance])
+    out = jnp.stack([lb, local_imbalance, global_imbalance])
+    width = emo_pool_probe_width(self.config)
+    if width:  # emo_pool_probe: this layer's pool statistics, or zeros if it drew none (e.g. eval)
+      probe = moe.EMO_POOL_PROBE.get()
+      stats = probe[-1] if probe else jnp.zeros((width,), jnp.float32)
+      out = jnp.concatenate([out, stats.astype(out.dtype)])
+    return out
 
   def _router_load_imbalance(self, top_k_indices):
     """OLMo-core's per-layer "load imbalance" and "global load imbalance" (max / mean tokens per expert).
@@ -2195,6 +2266,7 @@ class OLMoE3DecoderLayer(nnx.Module):
       slot: None | int = None,
       kv_cache: None | dict[str, Any] = None,
       attention_metadata: None | dict[str, Any] = None,
+      olmo_v8_meta: None | dict[str, Any] = None,
   ):
     del previous_chunk, slot
     if isinstance(inputs, tuple):
@@ -2217,6 +2289,7 @@ class OLMoE3DecoderLayer(nnx.Module):
           model_mode,
           kv_cache=kv_cache,
           attention_metadata=attention_metadata,
+          olmo_v8_meta=olmo_v8_meta,
       )
     else:
       mixer_out = self.mixer(normed, mixer_segment_ids)
@@ -2243,12 +2316,18 @@ class OLMoE3DecoderLayer(nnx.Module):
       latent_in = self.latent_down(ffn_in) if self.moe_block is not None else None
     if self.moe_block is not None:
       # input_ids carries the packed segment ids for the EMo document pools.
-      routed, load_balance_loss, _ = self.moe_block(
-          latent_in,
-          gate_inputs=ffn_in,
-          input_ids=decoder_segment_ids,
-          precomputed_gate_logits=precomputed_gate,
-      )
+      layer_idx_token = moe.EMO_LAYER_INDEX.set(self.layer_idx)
+      emo_probe_token = moe.EMO_POOL_PROBE.set([] if emo_pool_probe_width(self.config) else None)
+      try:
+        routed, load_balance_loss, _ = self.moe_block(
+            latent_in,
+            gate_inputs=ffn_in,
+            input_ids=decoder_segment_ids,
+            precomputed_gate_logits=precomputed_gate,
+        )
+      finally:
+        moe.EMO_POOL_PROBE.reset(emo_probe_token)
+        moe.EMO_LAYER_INDEX.reset(layer_idx_token)
       has_lb = self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None
       if has_lb or (self.config.use_multimodal and self.config.model_call_mode != "inference"):
         # Reference auxiliary loss adds a router z-loss: 1e-5 * mean(logsumexp(router logits)^2),
@@ -2256,22 +2335,29 @@ class OLMoE3DecoderLayer(nnx.Module):
         z_loss = jnp.mean(jax.scipy.special.logsumexp(router_logits.astype(jnp.float32), axis=-1) ** 2)
         if has_lb:
           if self.config.olmoe3_router_metrics:
-            # [lb, load imbalance, global load imbalance] from the routed MoE (see load_balance_loss).
+            # [lb, load imbalance, global load imbalance, *emo_pool_probe] from the routed MoE (see load_balance_loss).
             metrics = load_balance_loss
             load_balance_loss = metrics[0]
             self.sow(
                 nnx.Intermediate,
                 "olmoe3_router_metrics",
-                jnp.stack([load_balance_loss, _ROUTER_Z_LOSS_WEIGHT * z_loss, metrics[1], metrics[2]]),
+                jnp.concatenate([
+                    jnp.stack([load_balance_loss, _ROUTER_Z_LOSS_WEIGHT * z_loss, metrics[1], metrics[2]]),
+                    metrics[3:],  # emo_pool_probe's columns, if on
+                ]),
             )
           total_aux = jnp.asarray(load_balance_loss, dtype=jnp.float32) + _ROUTER_Z_LOSS_WEIGHT * z_loss
         else:
           if self.config.olmoe3_router_metrics:
             zero = jnp.zeros((), dtype=jnp.float32)
+            probe_zeros = jnp.zeros((emo_pool_probe_width(self.config),), dtype=jnp.float32)
             self.sow(
                 nnx.Intermediate,
                 "olmoe3_router_metrics",
-                jnp.stack([zero, _ROUTER_Z_LOSS_WEIGHT * z_loss, zero, zero]),
+                jnp.concatenate([
+                    jnp.stack([zero, _ROUTER_Z_LOSS_WEIGHT * z_loss, zero, zero]),
+                    probe_zeros,
+                ]),
             )
           total_aux = _ROUTER_Z_LOSS_WEIGHT * z_loss
         self.sow(nnx.Intermediate, "moe_lb_loss", total_aux)
@@ -2410,6 +2496,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       model_mode: str,
       previous_chunk=None,
       slot: None | int = None,
+      olmo_v8_meta: None | dict[str, Any] = None,
   ):
     @jax.custom_vjp
     def _olmoe3_scan_bwd_layer_fence(state_in, x_in):
@@ -2435,7 +2522,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       layer = getattr(self, f"layer_{i}")
       args = (decoder_segment_ids, decoder_positions, deterministic, model_mode, previous_chunk, slot)
       if not self.remat_layers:
-        x, _ = layer(x, *args)
+        x, _ = layer(x, *args, olmo_v8_meta=olmo_v8_meta)
         continue
       graphdef, state = nnx.split(layer)
 
@@ -2443,7 +2530,7 @@ class OLMoE3ScannableBlock(nnx.Module):
         if use_bwd_fence:
           state_in, x_in = _olmoe3_scan_bwd_layer_fence(state_in, x_in)
         merged = nnx.merge(graphdef, state_in)
-        out, _ = merged(x_in, *args)
+        out, _ = merged(x_in, *args, olmo_v8_meta=olmo_v8_meta)
         return out, nnx.state(merged)
 
       # The layers are unrolled here, so CSE must be blocked or XLA merges the
