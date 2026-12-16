@@ -20,6 +20,7 @@
 
 from typing import Any, Sequence, TypedDict
 import datetime
+import sys
 import re
 import functools
 import gc
@@ -79,6 +80,7 @@ from maxtext.input_pipeline import olmo_ppl_eval
 from maxtext.experimental.lineage import lineage_adapter
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
+from etils import epath
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
@@ -632,6 +634,8 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     )
   if getattr(config, "log_nonfinite_probe", False):
     aux["nonfinite_probe"] = nonfinite_probe_leaves(intermediate_outputs)
+  if getattr(config, "skip_guard", False) and is_train:
+    aux["skip_guard_image_nonfinite"] = image_emb_nonfinite_flag(config, intermediate_outputs)
   if getattr(config, "log_required_ragged_buffer_factor", False):
     # Probe: per-MoE-layer minimum ragged_buffer_factor that would have avoided drops (RoutedMoE sows it next to
     # moe_has_overflow). Leaf order of collect_intermediates_by_suffix; scanned layers contribute one entry each.
@@ -951,7 +955,13 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if config.skip_step_on_spikes:
     # Pass pre-clip `raw_grad_norm` so spikes clamped by gradient clipping or overflowed to `inf`
     # in fp32 norm calculation are accurately detected and skipped before momentum updates.
-    state.apply_gradients(grads, loss=loss, grad_norm=raw_grad_norm)
+    skip_loss = loss
+    if getattr(config, "skip_guard", False):
+      if "skip_guard_image_nonfinite" not in aux:
+        raise ValueError("skip_guard: this model path returned no image-embedding check (unsupported adapter)")
+      # A non-finite image embedding is skipped as a non-finite step, even when it reached no loss token.
+      skip_loss = jnp.where(aux["skip_guard_image_nonfinite"] > 0, jnp.nan, loss)
+    state.apply_gradients(grads, loss=skip_loss, grad_norm=raw_grad_norm)
   else:
     state.apply_gradients(grads)
   new_state = state
@@ -1125,6 +1135,13 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       "scalar": scalar_metrics,
       "scalars": {},
   }
+  if getattr(config, "skip_guard", False):
+    opt_state = nnx.to_pure_dict(nnx.state(new_state.optimizer)).get("opt_state", {})
+    if not isinstance(opt_state, dict) or "skips_nonfinite" not in opt_state:
+      raise ValueError("skip_guard: the skip-step optimizer state is not at the top of opt_state")
+    metrics["skip_guard"] = skip_guard_vector(
+        opt_state, aux["skip_guard_image_nonfinite"], loss, raw_grad_norm
+    )
   if config.moe_dropless_fallback == "step":
     metrics["has_moe_overflow"] = (
         has_moe_overflow if has_moe_overflow is not None else jnp.bool_(False)  # pyrefly: ignore[bad-assignment]
@@ -1212,6 +1229,167 @@ def _nonfinite_block_line(step, name, v) -> str:
       f"{head} first_stage={int(stages[0]) if stages.size else -1} per_stage={per_stage.tolist()} "
       f"nonzero_cells={len(nz)} cells(stage,row,rank,count)={cells}"
   )
+
+
+SKIP_GUARD_FIELDS = (
+    "skipped", "image_emb_nonfinite", "loss_nonfinite", "grad_norm_nonfinite", "loss", "raw_grad_norm",
+    "skips_nonfinite", "skips_spike", "consecutive_skips",
+)
+
+
+def image_emb_nonfinite_flag(config, intermediate_outputs):
+  """skip_guard: 1 if any row's image embeddings hold a non-finite entry, else 0 (int32 scalar; an `any`, so no count
+  can wrap). Raises at trace time when the model is multimodal and no image-embedding probe was sown, so a path that
+  skips the vision encoder cannot pass silently."""
+  # Every sow at every path (a path sown twice keeps both entries), unflattened: an `any` needs no reshard.
+  leaves = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "nonfinite_probe_image_emb", ravel=False)
+  if not leaves:
+    if getattr(config, "use_multimodal", False):
+      raise ValueError("skip_guard: no nonfinite_probe_image_emb intermediate; the vision encoder did not run")
+    return jnp.int32(0)
+  bad = jnp.zeros((), jnp.bool_)
+  for v in leaves:
+    bad = jnp.logical_or(bad, jnp.any(jnp.asarray(v) != 0))
+  return bad.astype(jnp.int32)
+
+
+def skip_guard_vector(opt_state, image_flag, loss, raw_grad_norm):
+  """skip_guard: float32 [len(SKIP_GUARD_FIELDS)] for the host check, from the step's skip-step optimizer state."""
+  f32 = lambda x: jnp.asarray(x, jnp.float32)
+  return jnp.stack(
+      [
+          f32(opt_state["is_skipped"]),
+          f32(jnp.asarray(image_flag) > 0),
+          f32(jnp.logical_not(jnp.isfinite(loss))),
+          f32(jnp.logical_not(jnp.isfinite(raw_grad_norm))),
+          f32(loss),
+          f32(raw_grad_norm),
+          f32(opt_state["skips_nonfinite"]),
+          f32(opt_state["skips_spike"]),
+          f32(opt_state["consecutive_skips"]),
+      ]
+  )
+
+
+def skip_guard_read(x) -> dict:
+  """The guard vector as every process sees it (a collective; every process calls it). Flags and counts are the max
+  over every physical copy on every host, so all processes take the same decision even if replicated copies disagree;
+  loss and grad norm are reported from the first copy."""
+  n = len(SKIP_GUARD_FIELDS)
+  shards = getattr(x, "addressable_shards", None)
+  if shards:  # start every local copy's transfer before waiting on any
+    local = np.stack([np.asarray(d, np.float32).reshape(-1)[:n] for d in jax.device_get(tuple(s.data for s in shards))])
+  else:
+    local = np.asarray(x, np.float32).reshape(1, -1)[:, :n]
+  rows = np.asarray(multihost_utils.process_allgather(local)).reshape(-1, n)
+  out = {k: float(rows[0, i]) for i, k in enumerate(SKIP_GUARD_FIELDS)}
+  for i, k in enumerate(SKIP_GUARD_FIELDS):
+    if k not in ("loss", "raw_grad_norm"):
+      out[k] = float(np.max(rows[:, i]))
+  return out
+
+
+# skip_guard host state, the same on every process: skipped steps (step -> kind) that earlier attempts journaled after
+# the save this attempt restored (they are not in the restored optimizer state), and the steps this attempt skipped.
+_SKIP_PRIOR: dict[int, str] = {}
+_SKIP_THIS_ATTEMPT: set[int] = set()
+_KINDS = ("nonfinite", "spike")
+
+
+def skip_guard_dir(config) -> epath.Path:
+  return epath.Path(config.base_output_directory) / config.run_name / "skip_guard"
+
+
+def skip_guard_startup(config, start_step):
+  """skip_guard: before the first step, on every process (a collective). Process 0 reads the journal and every process
+  takes its result, so hosts cannot split on a listing. Exit 1 if an earlier attempt halted (HALT marker); otherwise
+  keep the skips journaled at or after start_step: they were taken after the restored save, so its state lacks them.
+
+  The journal belongs to the output prefix: a new run needs a fresh run_name (or an empty skip_guard/ directory)."""
+  global _SKIP_PRIOR, _SKIP_THIS_ATTEMPT
+  _SKIP_PRIOR, _SKIP_THIS_ATTEMPT = {}, set()
+  if not getattr(config, "skip_guard", False):
+    return
+  d = skip_guard_dir(config)
+  halt, rows = 0, np.zeros((0, 2), np.int32)
+  if jax.process_index() == 0:
+    halt = int((d / "HALT").exists())
+    journal = {}
+    if d.exists():
+      for f in d.glob("step_*"):
+        _, step, kind = f.name.split("_")
+        if kind == "nonfinite" or int(step) not in journal:  # a step journaled as both kinds counts as non-finite
+          journal[int(step)] = kind
+    rows = np.asarray([(st, _KINDS.index(k)) for st, k in sorted(journal.items())], np.int32).reshape(-1, 2)
+  head = np.asarray(multihost_utils.broadcast_one_to_all(np.asarray([halt, len(rows)], np.int32)))
+  rows = np.asarray(multihost_utils.broadcast_one_to_all(rows if jax.process_index() == 0 else
+                                                         np.zeros((int(head[1]), 2), np.int32)))
+  if head[0]:
+    max_logging.log(f"SKIP-GUARD-HALT {d / 'HALT'} exists: an earlier attempt halted for the owner; not training")
+    sys.exit(1)
+  _SKIP_PRIOR = {int(st): _KINDS[int(k)] for st, k in rows if int(st) >= int(start_step)}
+  max_logging.log(
+      f"skip_guard: {len(rows)} skipped steps journaled; {len(_SKIP_PRIOR)} after the restored save (step"
+      f" {int(start_step)}) count on top of its state: {sorted(_SKIP_PRIOR.items())}"
+  )
+
+
+def _skip_guard_write(config, name, text):
+  """Process 0 writes one journal file; every process then waits at a barrier, so no peer's exit can tear down
+  process 0 before the write commits. A failed write is logged and does not stop the guard's decision."""
+  if jax.process_index() == 0:
+    try:
+      d = skip_guard_dir(config)
+      d.mkdir(parents=True, exist_ok=True)
+      (d / name).write_text(text)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      max_logging.log(f"SKIP-GUARD-JOURNAL-ERROR could not write {name}: {e!r}")
+  multihost_utils.sync_global_devices(f"skip_guard_{name}")
+
+
+def maybe_skip_guard(config, step, metrics):
+  """skip_guard: log every skipped step and exit 1 past the skip cap or on a second consecutive skip.
+
+  Runs after the step's program, before its checkpoint save, on every process. A skipped step left weights and Adam
+  state untouched (skip_step_on_spikes); the counts live in the optimizer state, and skips taken after its save by an
+  attempt that died come from the journal."""
+  if not getattr(config, "skip_guard", False):
+    return
+  if "skip_guard" not in metrics:
+    raise RuntimeError(f"skip_guard: step {step}'s program returned no guard vector")
+  g = skip_guard_read(metrics["skip_guard"])
+  kind = "nonfinite" if (g["image_emb_nonfinite"] or g["loss_nonfinite"] or g["grad_norm_nonfinite"]) else "spike"
+  if g["skipped"]:
+    _SKIP_THIS_ATTEMPT.add(int(step))
+  # Capped total: the optimizer state's count (this timeline), plus the steps an earlier attempt skipped after the
+  # restored save that this attempt has not skipped again (already in the state if it has). Spike skips count only
+  # when skip_guard_cap_counts_spikes.
+  spikes = getattr(config, "skip_guard_cap_counts_spikes", True)
+  state_total = int(g["skips_nonfinite"] + (g["skips_spike"] if spikes else 0))
+  lost = sum(1 for st, k in _SKIP_PRIOR.items() if st not in _SKIP_THIS_ATTEMPT and (spikes or k == "nonfinite"))
+  total = state_total + lost
+  reason = None
+  if total > config.skip_guard_max_skips:
+    reason = f"{total} {'skipped' if spikes else 'non-finite skipped'} steps > cap {config.skip_guard_max_skips}"
+  elif g["consecutive_skips"] >= 2:
+    reason = f"{int(g['consecutive_skips'])} consecutive skipped steps"
+  if g["skipped"]:
+    line = (
+        f"SKIP-STEP step={step} kind={kind} loss={g['loss']:.6g} raw_grad_norm={g['raw_grad_norm']:.6g}"
+        f" image_emb_nonfinite={int(g['image_emb_nonfinite'])} loss_nonfinite={int(g['loss_nonfinite'])}"
+        f" grad_norm_nonfinite={int(g['grad_norm_nonfinite'])} skips_nonfinite={int(g['skips_nonfinite'])}"
+        f" skips_spike={int(g['skips_spike'])} consecutive={int(g['consecutive_skips'])} total={total}"
+        f" cap={config.skip_guard_max_skips}"
+    )
+    if jax.process_index() == 0:
+      max_logging.log(line)
+  if reason:  # HALT first, so a failed journal write cannot keep the marker from being written
+    max_logging.log(f"SKIP-GUARD-HALT step={step}: {reason}; exiting for the owner")
+    _skip_guard_write(config, "HALT", f"step={step}: {reason}\n")
+  if g["skipped"]:
+    _skip_guard_write(config, f"step_{int(step):07d}_{kind}", line + "\n")
+  if reason:
+    sys.exit(1)
 
 
 def nonfinite_probe_log_lines(step, probe) -> list[str]:
@@ -1385,7 +1563,8 @@ def required_rbf_log_lines(config, step, probe, suffix=""):
   if dropped is not None:
     lines.append(
         f"MOE-DROPPED step={step} dropped={dropped.sum():.0f} routed={routed.sum():.0f} "
-        f"frac={dropped.sum() / max(routed.sum(), 1.0):.3e} per_layer=[{','.join(f'{v:.0f}' for v in dropped)}]{suffix}"
+        f"frac={dropped.sum() / max(routed.sum(), 1.0):.3e} per_layer=[{','.join(f'{v:.0f}' for v in dropped)}] "
+        f"routed_per_layer=[{','.join(f'{v:.0f}' for v in routed)}]{suffix}"
     )
   return lines
 
@@ -1481,6 +1660,7 @@ def training_loop_iteration(
             state, metrics = p_train_step_dropless(state, example_batch, *step_rng_args)
             _maybe_log_required_rbf(config, step, metrics, "dropless")
 
+  maybe_skip_guard(config, step, metrics)
   _maybe_log_loss_parts(config, step, metrics)
   step_time_delta = datetime.datetime.now() - last_step_completion
   last_step_completion = datetime.datetime.now()
@@ -1831,6 +2011,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   train_utils.maybe_apply_dcn_throttling(config)
 
   start_step = get_first_step(model, state)  # this is the start_step for training
+  skip_guard_startup(config, start_step)
   train_utils.validate_completed_steps(start_step, config.steps)
   if start_step == 0 and getattr(config, "olmo_seed_token_rows", None) and not config.enable_diloco:
     seed_token_rows(state.model, config.olmo_seed_token_rows)
