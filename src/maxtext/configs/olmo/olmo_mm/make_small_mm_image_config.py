@@ -42,11 +42,15 @@ def main():
   ap.add_argument("--work-dir", default="/tmp/olmo_mm_work")
   ap.add_argument("--out", required=True)
   ap.add_argument("--mixture", choices=("v1", "v4"), default="v1", help="OLMo-core stage-2 image mixture")
+  ap.add_argument("--variant", default="base",
+                  help="v4: olmo35_sft_mm_v4 variant (base = H306's v4; hires = H309's 24-crop document/OCR draws)")
   ap.add_argument("--data-root", default=None, help="v4: root of the copied v4 data tree (default: loader defaults)")
   ap.add_argument("--allow-placeholder-means", action="store_true",
                   help="v4: median v1 means for unmeasured sources (output marked PLACEHOLDER, not for launch)")
   ap.add_argument("--tokenizer-revision", default=None, help="replace the Tiny config's tokenizer_revision")
   args = ap.parse_args()
+  if args.variant != "base" and args.mixture != "v4":
+    raise SystemExit("--variant applies to --mixture v4 only")
 
   raw = json.load(open(TINY))
   ds = raw["dataset"]
@@ -72,7 +76,12 @@ def main():
     from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4  # pylint: disable=import-outside-toplevel
 
     names = list(v4.SOURCES)
-    mean_tokens, mean_loss = dict(v4.MEAN_TOKENS), dict(v4.MEAN_LOSS_WEIGHTS)
+    # Older OLMo-core commits have no variants; the base variant keeps their calls unchanged.
+    vkw = {} if args.variant == "base" else {"variant": args.variant}
+    if vkw:
+      mean_tokens, mean_loss = v4.mean_tokens(args.variant), v4.mean_loss_weights(args.variant)
+    else:
+      mean_tokens, mean_loss = dict(v4.MEAN_TOKENS), dict(v4.MEAN_LOSS_WEIGHTS)
     placeholders = [n for n in names if n not in mean_tokens or n not in mean_loss]
     if placeholders and not args.allow_placeholder_means:
       raise SystemExit(f"{len(placeholders)} v4 sources have no measured means: {placeholders}")
@@ -83,7 +92,7 @@ def main():
     mass = {n: examples[n] * mean_loss[n] for n in names}
     total_mass = sum(mass.values())
     ds["sources"] = {
-        n: v4.build_source_config(n, max_sequence_length=args.seq, data_root=args.data_root).as_config_dict()
+        n: v4.build_source_config(n, max_sequence_length=args.seq, data_root=args.data_root, **vkw).as_config_dict()
         for n in names
     }
     ds["target_loss_mass"] = {n: mass[n] / total_mass for n in names}
@@ -108,6 +117,8 @@ def main():
   if args.mixture == "v4":
     note = note.replace("stage-2 v1 mixture", "stage-2 v4 mixture (olmo35_sft_mm_v4)")
     note += f" Sources built by olmo35_sft_mm_v4.build_source_config (data_root={args.data_root})."
+    if vkw:
+      note += f" Variant {args.variant!r}."
     if placeholders:
       note = (f"PLACEHOLDER - NOT FOR LAUNCH: {len(placeholders)} sources use the median v1 mean tokens and loss "
               f"weight, not measurements: {', '.join(placeholders)}. " + note)
