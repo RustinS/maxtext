@@ -517,7 +517,7 @@ _V8_MASKING_KEYS = (
     "emo_segment_ids",
     "emo_branch_prefix_end",
 )
-_KDA_MAX_CONV_JUMPS = 2048
+_KDA_MAX_CONV_JUMPS = 4096
 _KDA_BRANCH_KEYS = (
     "kda_conv_prev_idx",
     "kda_conv_linear_mask",
