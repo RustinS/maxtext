@@ -20,6 +20,7 @@ says PLACEHOLDER and must not be launched. ``--tokenizer-revision`` replaces the
 """
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -75,9 +76,11 @@ def main():
     from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v1 as v1  # pylint: disable=import-outside-toplevel
     from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4  # pylint: disable=import-outside-toplevel
 
-    names = list(v4.SOURCES)
     # Older OLMo-core commits have no variants; the base variant keeps their calls unchanged.
     vkw = {} if args.variant == "base" else {"variant": args.variant}
+    # Share variants (OLMo-core token_shares) may change shares and add sources.
+    share_variant = bool(vkw) and "variant" in inspect.signature(v4.expected_examples).parameters
+    names = list(v4.token_shares(args.variant)) if share_variant else list(v4.SOURCES)
     if vkw:
       mean_tokens, mean_loss = v4.mean_tokens(args.variant), v4.mean_loss_weights(args.variant)
     else:
@@ -88,7 +91,7 @@ def main():
     for n in placeholders:
       mean_tokens.setdefault(n, statistics.median(v1.MEAN_TOKENS.values()))
       mean_loss.setdefault(n, statistics.median(v1.MEAN_LOSS_WEIGHTS.values()))
-    examples = v4.expected_examples(args.dose, mean_tokens=mean_tokens)
+    examples = v4.expected_examples(args.dose, mean_tokens=mean_tokens, **(vkw if share_variant else {}))
     mass = {n: examples[n] * mean_loss[n] for n in names}
     total_mass = sum(mass.values())
     ds["sources"] = {
