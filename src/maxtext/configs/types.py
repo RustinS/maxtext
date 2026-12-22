@@ -1274,6 +1274,13 @@ class MoEGeneral(BaseModel):
           " Two consecutive skips halt the run either way."
       ),
   )
+  skip_guard_max_consecutive_spikes: int = Field(
+      2,
+      description=(
+          "skip_guard: halt once this many consecutive steps are skipped when the latest skip is a finite spike"
+          " (default 2, the original rule). A non-finite skip still halts at 2 consecutive skips."
+      ),
+  )
   skip_guard_max_skips: int = Field(
       -1,
       description="skip_guard: the most skipped steps (both kinds) a run may take; set it to 1% of the registered updates, rounded (32 at 3,211).",
