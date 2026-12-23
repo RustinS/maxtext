@@ -1395,7 +1395,7 @@ def maybe_skip_guard(config, step, metrics):
   reason = None
   if total > config.skip_guard_max_skips:
     reason = f"{total} {'skipped' if spikes else 'non-finite skipped'} steps > cap {config.skip_guard_max_skips}"
-  elif g["consecutive_skips"] >= 2:
+  elif g["consecutive_skips"] >= (2 if kind == "nonfinite" else max(2, int(getattr(config, "skip_guard_max_consecutive_spikes", 2)))):
     reason = f"{int(g['consecutive_skips'])} consecutive skipped steps"
   if g["skipped"]:
     line = (
