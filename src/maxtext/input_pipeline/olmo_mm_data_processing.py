@@ -1363,6 +1363,9 @@ def build_olmo_core_mixture_loader(
       pad_token_id = dataset.tokenizer.eos_token_id
     if pad_token_id is None:
       raise ValueError("Tokenizer in OLMo-core multimodal mixture must define pad_token_id or eos_token_id.")
+    from olmo_core.nn.vision.molmo2_tokens import IM_PATCH_ID
+
+    im_patch_id = getattr(getattr(dataset, "token_ids", None), "im_patch_id", IM_PATCH_ID)
     loader = MixtureDataLoader(
         dataset.datasets,
         dataset.weights,
@@ -1372,6 +1375,7 @@ def build_olmo_core_mixture_loader(
             batch_metadata=dl_cfg.batch_metadata,
             image_dtype=dl_cfg.image_dtype.as_pt() if dl_cfg.image_dtype is not None else None,
             compact_images=dl_cfg.compact_images,
+            image_patch_token_id=im_patch_id,
         ),
         work_dir=dl_cfg.work_dir,
         global_batch_size=dl_cfg.global_batch_size,
