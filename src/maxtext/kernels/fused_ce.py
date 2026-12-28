@@ -686,3 +686,65 @@ def sharded_fused_linear_cross_entropy(
       out_specs=(token_spec, token_spec),
       check_vma=False,
   )(x, w, targets, weights)
+
+
+def sharded_fused_linear_cross_entropy_multi_exit(
+    xs: jax.Array,
+    w: jax.Array,
+    targets: jax.Array,
+    weights: jax.Array,
+    *,
+    mesh: jax.sharding.Mesh,
+    token_spec: jax.sharding.PartitionSpec,
+    w_spec: jax.sharding.PartitionSpec,
+    z_loss: float = 0.0,
+    cfg: FusedCEConfig | None = None,
+) -> tuple[jax.Array, jax.Array]:
+  """Batched multi-exit `sharded_fused_linear_cross_entropy` across `R` early-exit hidden states.
+
+  Runs all `R` exits inside ONE `shard_map` + ONE `_linear_lse_and_target_logit` call so the LM
+  head kernel is all-gathered ONCE in forward and its f32 gradient `dw` is accumulated into ONE
+  buffer and reduce-scattered ONCE in backward (saving `(R - 1)` full `dw` buffers and
+  `(R - 1)` f32 reduce-scatters vs calling `sharded_fused_linear_cross_entropy` per exit).
+
+  Args:
+    xs: `[R, B, S, D]` exit hidden states (axis 0 replicated across mesh).
+    w: `[D, V]` LM-head kernel.
+    targets: `[B, S]` integer targets.
+    weights: `[B, S]` per-token weights.
+    mesh: device mesh.
+    token_spec: PartitionSpec of `[B, S]`.
+    w_spec: PartitionSpec of `w`.
+    z_loss: z-loss coefficient.
+    cfg: tiling configuration.
+
+  Returns:
+    `(loss, z_loss_term)` per exit and token, `[R, B, S]` f32.
+  """
+  token_spec = jax.sharding.PartitionSpec(*(tuple(token_spec) + (None,) * (2 - len(tuple(token_spec))))[:2])
+  w_spec = jax.sharding.PartitionSpec(*(tuple(w_spec) + (None,) * (2 - len(tuple(w_spec))))[:2])
+  xs_spec = jax.sharding.PartitionSpec(None, token_spec[0], token_spec[1], None)
+  out_spec = jax.sharding.PartitionSpec(None, token_spec[0], token_spec[1])
+
+  cfg = dataclasses.replace(cfg or FusedCEConfig(), w_gather_axes=(_spec_axes(w_spec[0]), _spec_axes(w_spec[1])))
+
+  def _local(xs_l, w_l, t_l, m_l):
+    r_count = xs_l.shape[0]
+    lead_shape = t_l.shape
+    d = xs_l.shape[-1]
+    t_bcast = jnp.broadcast_to(t_l[None, ...], (r_count,) + lead_shape)
+    lse, tl = linear_lse_and_target_logit(xs_l.reshape(-1, d), w_l, t_bcast.reshape(-1), cfg)
+    lse = lse.reshape((r_count,) + lead_shape)
+    tl = tl.reshape((r_count,) + lead_shape)
+    z_term = z_loss * jnp.square(lse)
+    loss = lse - tl + z_term
+    m_f = m_l.astype(jnp.float32)[None, ...]
+    return loss * m_f, z_term * m_f
+
+  return jax.shard_map(
+      _local,
+      mesh=mesh,
+      in_specs=(xs_spec, w_spec, token_spec, token_spec),
+      out_specs=(out_spec, out_spec),
+      check_vma=False,
+  )(xs, w, targets, weights)

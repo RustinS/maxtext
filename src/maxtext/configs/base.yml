@@ -1847,6 +1847,14 @@ moe_a2a_token_chunks: 1
 kda_conv_in_compute_dtype: false
 # Rematerialize each OLMoE3 layer on its own instead of per mixer cycle.
 olmoe3_per_layer_remat: false
+# Ouro/LoopLM-style full-model looping for OLMoE3 (R=1 is legacy baseline).
+olmoe3_loop_repeats: 1
+olmoe3_loop_include_layers_0: true
+olmoe3_loop_exit_weights: []
+olmo_loop_adapter_lr_scale: 1.0
+olmo_loop_adapter_warmup_steps: 0
+olmo_loop_router_lr_scale: 1.0
+allow_missing_loop_params: false
 # OLMoE3 weight init, as OLMo-core's InitMethod: "normal" (truncated normal, std 0.02, the reference's) or
 # "nanochat" (spectral condition: std 1/sqrt(fan_in) * min(1, sqrt(fan_out/fan_in)) per matrix, 1/sqrt(kernel)
 # for the KDA short convs, std 1.0 untruncated embeddings). Init only: optimizer and forward pass are unchanged.

@@ -746,6 +746,45 @@ class NNXDecoder(nnx.Module):
           first_layer_idx=interval,
           **remat_kwargs,
       )
+    if int(getattr(config, "olmoe3_loop_repeats", 1)) > 1:
+      if num_scanned_cycles <= 0 and not bool(getattr(config, "olmoe3_loop_include_layers_0", True)):
+        raise ValueError("olmoe3_loop_repeats > 1 with olmoe3_loop_include_layers_0=False requires scanned cycles.")
+      self.loop_adapters = olmoe3.OLMoE3LoopAdapters(
+          config,
+          num_scanned_cycles=num_scanned_cycles,
+          rngs=rngs.fork(),
+      )
+      # Copy freshly initialized r=0 routers into loop_adapters/gate/* so from-scratch / synthetic
+      # compile runs never route with all-zero kernels (load_parameters_path retrofit still overwrites
+      # these from restored r=0 checkpoint routers in _init_olmoe3_loop_routers_from_r0).
+      extra_r = int(config.olmoe3_loop_repeats) - 1
+      scan_axis = int(config.param_scan_axis)
+      if num_scanned_cycles > 0:
+        sb_r0 = jnp.stack(
+            [
+                (
+                    jnp.moveaxis(getattr(self.scanned_blocks, f"layer_{j}").moe_block.gate.kernel[...], scan_axis, 0)
+                    if scan_axis != 0
+                    else getattr(self.scanned_blocks, f"layer_{j}").moe_block.gate.kernel[...]
+                ).astype(jnp.float32)
+                for j in range(interval)
+            ],
+            axis=1,
+        )  # [M, interval, d, E]
+        self.loop_adapters.gate.scanned_blocks_kernel.set_value(
+            jnp.broadcast_to(sb_r0[None, ...], (extra_r,) + sb_r0.shape).copy()
+        )
+      if bool(config.olmoe3_loop_include_layers_0) and (interval - config.first_num_dense_layers) > 0:
+        l0_r0 = jnp.stack(
+            [
+                getattr(self.layers_0, f"layer_{j}").moe_block.gate.kernel[...].astype(jnp.float32)
+                for j in range(config.first_num_dense_layers, interval)
+            ],
+            axis=0,
+        )  # [l0_moe, d, E]
+        self.loop_adapters.gate.layers_0_kernel.set_value(
+            jnp.broadcast_to(l0_r0[None, ...], (extra_r,) + l0_r0.shape).copy()
+        )
 
   def _init_scanned_deepseek4(self, rngs):
     """Initializes DeepSeek V4 scanned layers: unrolls prefix hash layers and scans remaining full blocks."""
@@ -2657,6 +2696,16 @@ class NNXDecoder(nnx.Module):
       shared_emo_root = self.rngs.params.key[...]
     emo_root_token = moe.EMO_SHARED_ROOT_KEY.set(shared_emo_root)
     try:
+      if int(getattr(cfg, "olmoe3_loop_repeats", 1)) > 1:
+        return self._apply_olmoe3_looped_blocks(
+            y,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            layer_call_kwargs=layer_call_kwargs,
+        )
+
       y, _ = self.layers_0(
           y,
           decoder_segment_ids,
@@ -2683,6 +2732,452 @@ class NNXDecoder(nnx.Module):
     finally:
       moe.EMO_SHARED_ROOT_KEY.reset(emo_root_token)
     return y
+
+  def _apply_olmoe3_looped_blocks(
+      self,
+      y: jnp.ndarray,
+      decoder_segment_ids,
+      decoder_positions,
+      deterministic: bool,
+      model_mode: str,
+      *,
+      layer_call_kwargs: dict[str, Any],
+  ) -> jnp.ndarray:
+    """Applies Ouro/LoopLM-style full-model R-pass looping (120L or 104L) via a single outer jax.lax.scan.
+
+    Implements:
+      - FM2 norm-recentered 50/50 entry anchoring + Ouro-interpolated outer vector gate (bit-exact Step-0 identity).
+      - FM3 exact 39x-conserving MoE aux-loss weighting w_r = a_r / (1 + a_1 + a_2) (zero Step-0 router scrambling).
+      - FM4 raw pre-norm exit states [R, B, S, D] sown as `loop_exit_hidden_states` for early-exit supervision.
+      - Pure pre-scan nnx.split (no nnx.Intermediate in scan carry; 1x XLA HLO size).
+    """
+    cfg = self.config
+    adapters: olmoe3.OLMoE3LoopAdapters = self.loop_adapters
+    repeats = int(cfg.olmoe3_loop_repeats)
+    include_l0 = bool(cfg.olmoe3_loop_include_layers_0)
+    interval = int(cfg.inhomogeneous_layer_cycle_interval)
+    first_dense = int(cfg.first_num_dense_layers)
+    num_scanned_cycles = cfg.num_decoder_layers // interval - 1
+    d = int(cfg.emb_dim)
+    eps = float(cfg.normalization_layer_epsilon)
+
+    def _rmsnorm_fp32(x: jnp.ndarray, scale: jnp.ndarray | float) -> jnp.ndarray:
+      x_f = x.astype(jnp.float32)
+      rms_inv = jax.lax.rsqrt(jnp.mean(jnp.square(x_f), axis=-1, keepdims=True) + eps)
+      return x_f * rms_inv * jnp.asarray(scale, dtype=jnp.float32)
+
+    def _extract_block_inter(block_mod, start_moe: int):
+      lb_list, rm_list, ent_list, topk_list, topk_mask_list = [], [], [], [], []
+      ovf_list, fb_list, rbf_list, mlr_list = [], [], [], []
+
+      def _read_sow(mod, attr: str):
+        if not hasattr(mod, attr):
+          return None
+        val = getattr(mod, attr)
+        val = val.get_value() if hasattr(val, "get_value") else val
+        return val[0] if isinstance(val, tuple) else val
+
+      for j in range(start_moe, interval):
+        lyr = getattr(block_mod, f"layer_{j}")
+        v = _read_sow(lyr, "moe_lb_loss")
+        if v is not None:
+          lb_list.append(v)
+        v = _read_sow(lyr, "olmoe3_router_metrics")
+        if v is not None:
+          rm_list.append(v)
+        v = _read_sow(lyr, "loop_router_entropy")
+        if v is not None:
+          ent_list.append(v)
+        v = _read_sow(lyr, "loop_router_topk_sample")
+        if v is not None:
+          topk_list.append(v)
+        v = _read_sow(lyr, "loop_router_topk_mask")
+        if v is not None:
+          topk_mask_list.append(v)
+        mb = getattr(lyr, "moe_block", None)
+        if mb is not None:
+          for attr, dst in (
+              ("moe_has_overflow", ovf_list),
+              ("moe_dropless_fallback", fb_list),
+              ("moe_required_rbf", rbf_list),
+              ("moe_max_load_ratio", mlr_list),
+          ):
+            mv = _read_sow(mb, attr)
+            if mv is not None:
+              dst.append(mv)
+      return (
+          jnp.stack(lb_list, axis=0) if lb_list else None,
+          jnp.stack(rm_list, axis=0) if rm_list else None,
+          jnp.stack(ent_list, axis=0) if ent_list else None,
+          jnp.stack(topk_list, axis=0) if topk_list else None,
+          jnp.stack(topk_mask_list, axis=0) if topk_mask_list else None,
+          jnp.stack(ovf_list, axis=0) if ovf_list else None,
+          jnp.stack(fb_list, axis=0) if fb_list else None,
+          jnp.stack(rbf_list, axis=0) if rbf_list else None,
+          jnp.stack(mlr_list, axis=0) if mlr_list else None,
+      )
+
+    # For 104L (include_l0=False), run Cycle 0 (layers_0) once as an unlooped multimodal prelude.
+    if not include_l0:
+      y, _ = self.layers_0(
+          y,
+          decoder_segment_ids,
+          decoder_positions,
+          deterministic,
+          model_mode,
+          **layer_call_kwargs,
+      )
+
+    h_entry = checkpoint_name(y, "decoder_layer_input")
+    sigma_entry = jax.lax.stop_gradient(
+        jnp.sqrt(jnp.mean(jnp.square(h_entry.astype(jnp.float32)), axis=-1, keepdims=True) + eps)
+    )
+    h_rms_entry = jax.lax.stop_gradient(jnp.sqrt(jnp.mean(jnp.square(h_entry.astype(jnp.float32))) + eps))
+
+    # FM3 exact budget-conserving aux weights: w_0 + w_1 + ... = 1.0 always; w_{r>=1} = 0 at Step 0.
+    gamma_extra = adapters.gamma[...].astype(jnp.float32)  # [R-1, d]
+    a_extra = jax.lax.stop_gradient(jnp.sqrt(jnp.mean(jnp.square(jnp.tanh(gamma_extra)), axis=-1)))  # [R-1]
+    a_all = jnp.concatenate([jnp.ones((1,), dtype=jnp.float32), a_extra], axis=0)  # [R]
+    w_aux_all = a_all / jnp.sum(a_all)  # [R]
+
+    # Stack FM2 per-pass vectors along axis 0 (length R).
+    is_extra_all = jnp.arange(repeats) > 0
+    gamma_all = jnp.concatenate([jnp.zeros((1, d), dtype=jnp.float32), gamma_extra], axis=0)
+    beta_all = jnp.concatenate(
+        [jnp.ones((1, d), dtype=jnp.float32), adapters.beta_anchor[...].astype(jnp.float32)], axis=0
+    )
+    e_all = jnp.concatenate(
+        [jnp.zeros((1, d), dtype=jnp.float32), adapters.e_loop[...].astype(jnp.float32)], axis=0
+    )
+    norm_in_all = jnp.concatenate(
+        [jnp.ones((1, d), dtype=jnp.float32), adapters.norm_in_scale[...].astype(jnp.float32)], axis=0
+    )
+    norm_h_scale = adapters.norm_h_scale[...].astype(jnp.float32)
+
+    # Pure pre-scan splits (pop any stale Intermediates so scan carry/state never contains them).
+    # Thread plain uint32 RngCount arrays through the outer scan carry and write them back after
+    # scan so dropout / non-per-step EMo advance cleanly across both loop passes and training steps.
+    def _extract_rng_counts(st):
+      return jax.tree.map(lambda x: x[...], nnx.filter_state(st, nnx.RngCount))
+
+    def _inject_rng_counts(st, counts):
+      if not jax.tree.leaves(counts):
+        return st
+      st_copy = nnx.clone(st) if hasattr(nnx, "clone") else jax.tree.map(lambda x: x, st)
+      count_leaves = iter(jax.tree.leaves(counts))
+
+      def _replace(v):
+        if isinstance(v, nnx.RngCount):
+          return v.replace(next(count_leaves))
+        return v
+
+      return jax.tree.map(_replace, st_copy, is_leaf=lambda x: isinstance(x, nnx.Variable))
+
+    def _write_back_rng_counts(mod, final_counts):
+      leaves = jax.tree.leaves(final_counts)
+      if not leaves:
+        return
+      cnt_iter = iter(leaves)
+      for _, var in nnx.iter_graph(mod):
+        if isinstance(var, nnx.RngCount):
+          var.set_value(next(cnt_iter))
+
+    l0_graphdef = l0_params = l0_state = None
+    l0_rng_init = ()
+    l0_ov_all = None
+    if include_l0:
+      nnx.pop(self.layers_0, nnx.Intermediate)
+      l0_graphdef, l0_params, l0_state = nnx.split(self.layers_0, nnx.Param, ...)
+      l0_rng_init = _extract_rng_counts(l0_state)
+      has_l0_moe = (interval - first_dense) > 0
+      if has_l0_moe:
+        l0_r0_routers = jnp.stack(
+            [l0_params[f"layer_{j}"]["moe_block"]["gate"]["kernel"][...] for j in range(first_dense, interval)],
+            axis=0,
+        )  # [l0_moe, d, E]
+        l0_routers_all = jnp.concatenate(
+            [l0_r0_routers[None, ...], adapters.gate.layers_0_kernel[...].astype(l0_r0_routers.dtype)], axis=0
+        )  # [R, l0_moe, d, E]
+      else:
+        l0_routers_all = None
+      l0_ov_all = {
+          "router_kernels": l0_routers_all,
+          "delta_norm": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_norm_l0[...].shape[1:], jnp.float32), adapters.delta_norm_l0[...]],
+              axis=0,
+          ),
+          "delta_A_log": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_A_log_l0[...].shape[1:], jnp.float32), adapters.delta_A_log_l0[...]],
+              axis=0,
+          ),
+          "delta_dt_bias": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_dt_bias_l0[...].shape[1:], jnp.float32), adapters.delta_dt_bias_l0[...]],
+              axis=0,
+          ),
+          "delta_ssmax_scale": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_ssmax_l0[...].shape[1:], jnp.float32), adapters.delta_ssmax_l0[...]],
+              axis=0,
+          ),
+      }
+
+    sb_graphdef = sb_params = sb_state = None
+    sb_rng_init = ()
+    sb_ov_all = None
+    if num_scanned_cycles > 0:
+      nnx.pop(self.scanned_blocks, nnx.Intermediate)
+      sb_graphdef, sb_params, sb_state = nnx.split(self.scanned_blocks, nnx.Param, ...)
+      scan_axis = cfg.param_scan_axis
+      if scan_axis != 0:
+        sb_params = jax.tree.map(lambda x: jnp.moveaxis(x, scan_axis, 0) if x.ndim > scan_axis else x, sb_params)
+      sb_params = maxtext_utils_nnx.nnx_ensure_scan_leading_axis(sb_params, num_scanned_cycles)
+      sb_state = maxtext_utils_nnx.nnx_ensure_scan_leading_axis(sb_state, num_scanned_cycles)
+      sb_rng_init = _extract_rng_counts(sb_state)
+      sb_r0_routers = jnp.stack(
+          [sb_params[f"layer_{j}"]["moe_block"]["gate"]["kernel"][...] for j in range(interval)],
+          axis=1,
+      )  # [M, interval, d, E]
+      sb_routers_all = jnp.concatenate(
+          [sb_r0_routers[None, ...], adapters.gate.scanned_blocks_kernel[...].astype(sb_r0_routers.dtype)], axis=0
+      )  # [R, M, interval, d, E]
+      sb_ov_all = {
+          "router_kernels": sb_routers_all,
+          "delta_norm": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_norm_sb[...].shape[1:], jnp.float32), adapters.delta_norm_sb[...]],
+              axis=0,
+          ),
+          "delta_A_log": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_A_log_sb[...].shape[1:], jnp.float32), adapters.delta_A_log_sb[...]],
+              axis=0,
+          ),
+          "delta_dt_bias": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_dt_bias_sb[...].shape[1:], jnp.float32), adapters.delta_dt_bias_sb[...]],
+              axis=0,
+          ),
+          "delta_ssmax_scale": jnp.concatenate(
+              [jnp.zeros((1,) + adapters.delta_ssmax_sb[...].shape[1:], jnp.float32), adapters.delta_ssmax_sb[...]],
+              axis=0,
+          ),
+      }
+
+    policy = self.get_remat_policy()
+    if cfg.save_fsdp_gathered_weights:
+      policy = save_gathered_fsdp_weights_policy(policy)
+    prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
+
+    def _run_scanned_cycles(x_in, sb_rng_in, sb_ov_r, aux_scale_r):
+      sb_state_r = _inject_rng_counts(sb_state, sb_rng_in)
+
+      def _sb_step(carry_c, scan_x):
+        c_params, c_state, c_ov = scan_x
+        c_params, c_state = maxtext_utils_nnx.nnx_remove_scan_axis((c_params, c_state), "layers")
+        if cfg.parameter_memory_host_offload:
+          c_params = jax.tree.map(lambda t: jax.device_put(t, max_utils.device_space()), c_params)
+        else:
+          c_params = hoist_fsdp_weight_gather(c_params, self.mesh, cfg)
+        block = nnx.merge(sb_graphdef, c_params, c_state, copy=True)
+        ov_with_aux = dict(c_ov, aux_loss_scale=aux_scale_r)
+        out_c, _ = block(
+            carry_c,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            loop_overrides=ov_with_aux,
+            **layer_call_kwargs,
+        )
+        inter_c = _extract_block_inter(block, start_moe=0)
+        new_c_rng = _extract_rng_counts(nnx.state(block, nnx.RngCount))
+        return out_c, (new_c_rng, inter_c)
+
+      step_fn = _sb_step if cfg.olmoe3_per_layer_remat else jax.checkpoint(_sb_step, policy=policy, prevent_cse=prevent_cse)
+      out_sb, (new_sb_rng, sb_inter) = jax.lax.scan(step_fn, x_in, (sb_params, sb_state_r, sb_ov_r), unroll=1)
+      return out_sb, new_sb_rng, sb_inter
+
+    # Local zero-collective strided sampler for FP32 raw_delta cosine diagnostic (48 KiB/chip).
+    act_axis_names = self.layers_0.layer_0.activation_axis_names
+    delta_spec = jax.sharding.PartitionSpec(
+        olmoe3.active_dim_spec(self.mesh, act_axis_names[0], cfg.logical_axis_rules, int(h_entry.shape[0])),
+        olmoe3.active_dim_spec(self.mesh, act_axis_names[1], cfg.logical_axis_rules, int(h_entry.shape[1])),
+        olmoe3.active_dim_spec(self.mesh, act_axis_names[2], cfg.logical_axis_rules, int(h_entry.shape[2])),
+    )
+
+    def _sample_raw_delta_local(arr_l):
+      s_loc = int(arr_l.shape[1])
+      n_loc = min(s_loc, 8)
+      stride = max(1, s_loc // n_loc)
+      return arr_l[:, ::stride, :][:, :n_loc, :]
+
+    def _run_l0_block(x_in, l0_rng_in, l0_ov_r, aux_scale_r):
+      l0_state_r = _inject_rng_counts(l0_state, l0_rng_in)
+
+      def _l0_body(x_cur, p_in, s_in, ov_in):
+        l0_block = nnx.merge(l0_graphdef, p_in, s_in, copy=True)
+        l0_ov_with_aux = dict(ov_in, aux_loss_scale=aux_scale_r)
+        out_l0, _ = l0_block(
+            x_cur,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            loop_overrides=l0_ov_with_aux,
+            **layer_call_kwargs,
+        )
+        inter_l0 = _extract_block_inter(l0_block, start_moe=first_dense)
+        new_l0_rng = _extract_rng_counts(nnx.state(l0_block, nnx.RngCount))
+        return out_l0, new_l0_rng, inter_l0
+
+      if (not cfg.olmoe3_per_layer_remat) and (cfg.remat_policy != "none"):
+        return jax.checkpoint(_l0_body, policy=policy, prevent_cse=prevent_cse)(x_in, l0_params, l0_state_r, l0_ov_r)
+      return _l0_body(x_in, l0_params, l0_state_r, l0_ov_r)
+
+    def _outer_pass_fn(carry, r_x):
+      h_prev, l0_rng_c, sb_rng_c = carry
+      is_extra_r, gamma_r, beta_r, e_r, norm_in_r, aux_scale_r, l0_ov_r, sb_ov_r = r_x
+      # FM2 norm-recentered 50/50 entry anchor (bit-exact h_prev at r == 0).
+      mixed = _rmsnorm_fp32(h_prev, norm_h_scale) + beta_r * _rmsnorm_fp32(h_entry, 1.0) + e_r
+      h_in_extra = (sigma_entry * _rmsnorm_fp32(mixed, norm_in_r)).astype(h_prev.dtype)
+      h_in = jnp.where(is_extra_r, h_in_extra, h_prev)
+
+      cur = h_in
+      l0_inter = (None,) * 9
+      new_l0_rng = l0_rng_c
+      if include_l0:
+        cur, new_l0_rng, l0_inter = _run_l0_block(cur, l0_rng_c, l0_ov_r, aux_scale_r)
+
+      sb_inter = (None,) * 9
+      new_sb_rng = sb_rng_c
+      if num_scanned_cycles > 0:
+        cur, new_sb_rng, sb_inter = _run_scanned_cycles(cur, sb_rng_c, sb_ov_r, aux_scale_r)
+
+      h_raw = cur
+      # FM2 Ouro-interpolated outer vector gate (bit-exact h_raw at r == 0; bit-exact h_prev when gamma_r == 0).
+      gate_r = jnp.tanh(gamma_r)
+      h_gated = (
+          h_prev.astype(jnp.float32) + gate_r * (h_raw.astype(jnp.float32) - h_prev.astype(jnp.float32))
+      ).astype(h_prev.dtype)
+      h_next = jnp.where(is_extra_r, h_gated, h_raw)
+
+      raw_delta_f32 = jax.lax.stop_gradient(h_raw.astype(jnp.float32) - h_prev.astype(jnp.float32))
+      raw_delta_sample = jax.shard_map(
+          _sample_raw_delta_local,
+          mesh=self.mesh,
+          in_specs=delta_spec,
+          out_specs=delta_spec,
+          check_vma=False,
+      )(raw_delta_f32)
+      h_rms_r = jax.lax.stop_gradient(jnp.sqrt(jnp.mean(jnp.square(h_next.astype(jnp.float32))) + eps))
+      rel_delta_r = jax.lax.stop_gradient(
+          jnp.sqrt(jnp.mean(jnp.square((h_next - h_prev).astype(jnp.float32))))
+          / (jnp.sqrt(jnp.mean(jnp.square(h_prev.astype(jnp.float32)))) + 1e-6)
+      )
+      return (h_next, new_l0_rng, new_sb_rng), (h_next, l0_inter, sb_inter, h_rms_r, rel_delta_r, raw_delta_sample)
+
+    outer_xs = (is_extra_all, gamma_all, beta_all, e_all, norm_in_all, w_aux_all, l0_ov_all, sb_ov_all)
+    (y_final, final_l0_rng, final_sb_rng), (
+        exit_states,
+        l0_inter_all,
+        sb_inter_all,
+        h_rms_all,
+        rel_delta_all,
+        raw_delta_samples,
+    ) = jax.lax.scan(_outer_pass_fn, (h_entry, l0_rng_init, sb_rng_init), outer_xs, unroll=1)
+
+    if include_l0:
+      _write_back_rng_counts(self.layers_0, final_l0_rng)
+    if num_scanned_cycles > 0:
+      _write_back_rng_counts(self.scanned_blocks, final_sb_rng)
+
+    # Assemble flattened virtual-order intermediates per pass r = 0..R-1 and sow ONCE.
+    def _concat_pass_inter(idx: int):
+      parts = []
+      if include_l0 and l0_inter_all[idx] is not None:
+        parts.append(l0_inter_all[idx])  # [R, l0_moe, ...]
+      if num_scanned_cycles > 0 and sb_inter_all[idx] is not None:
+        t = sb_inter_all[idx]  # [R, M, interval, ...]
+        parts.append(t.reshape((repeats, num_scanned_cycles * interval) + t.shape[3:]))
+      if not parts:
+        return None
+      return jnp.concatenate(parts, axis=1)  # [R, n_loop_moe, ...]
+
+    all_lb = _concat_pass_inter(0)
+    all_rm = _concat_pass_inter(1)
+    all_ent = _concat_pass_inter(2)
+    all_topk = _concat_pass_inter(3)
+    all_topk_mask = _concat_pass_inter(4)
+    all_ovf = _concat_pass_inter(5)
+    all_fb = _concat_pass_inter(6)
+    all_rbf = _concat_pass_inter(7)
+    all_mlr = _concat_pass_inter(8)
+
+    if all_lb is not None:
+      # Each pass r is already scaled by w_aux_r[r] (sum w_aux_r == 1.0); summing across axis 0 yields
+      # [n_loop_moe] so both moe_aux_loss_reduction='sum' and 'mean' preserve exact 39-layer scaling!
+      self.sow(nnx.Intermediate, "moe_lb_loss", jnp.sum(all_lb, axis=0))
+    if all_rm is not None:
+      self.sow(nnx.Intermediate, "olmoe3_loop_router_metrics", all_rm)
+      self.sow(nnx.Intermediate, "olmoe3_loop_router_w_aux", jax.lax.stop_gradient(w_aux_all))
+    if all_ovf is not None:
+      self.sow(nnx.Intermediate, "moe_has_overflow", all_ovf)
+    if all_fb is not None:
+      self.sow(nnx.Intermediate, "moe_dropless_fallback", all_fb)
+    if all_rbf is not None:
+      self.sow(nnx.Intermediate, "moe_required_rbf", all_rbf)
+    if all_mlr is not None:
+      self.sow(nnx.Intermediate, "moe_max_load_ratio", all_mlr)
+    self.sow(nnx.Intermediate, "loop_exit_hidden_states", exit_states)
+
+    # Compact stop-gradient diagnostic telemetry for W&B Phase 0 gates.
+    diag: dict[str, jax.Array] = {
+        "h_rms_entry": h_rms_entry,
+        "w_aux_r": jax.lax.stop_gradient(w_aux_all),
+        "h_rms_r": h_rms_all,
+        "rel_delta_r": rel_delta_all,
+        "tanh_gamma_rms": jax.lax.stop_gradient(jnp.sqrt(jnp.mean(jnp.square(jnp.tanh(gamma_extra)), axis=-1))),
+        "gamma_neg_frac": jax.lax.stop_gradient(jnp.mean((gamma_extra < 0.0).astype(jnp.float32), axis=-1)),
+        "beta_anchor_rms": jax.lax.stop_gradient(
+            jnp.sqrt(jnp.mean(jnp.square(adapters.beta_anchor[...].astype(jnp.float32)), axis=-1))
+        ),
+    }
+    if repeats >= 3:
+      g1, g2 = jax.lax.stop_gradient(gamma_extra[0]), jax.lax.stop_gradient(gamma_extra[1])
+      diag["gamma_1_2_rel_diff"] = jnp.linalg.norm(g1 - g2) / (0.5 * (jnp.linalg.norm(g1) + jnp.linalg.norm(g2)) + 1e-6)
+      # Raw FP32 pre-gate refinement cosine cos(h_raw_1 - h_0, h_raw_2 - h_1) without BF16 quantization bias.
+      d1 = raw_delta_samples[1]
+      d2 = raw_delta_samples[2]
+      diag["cos_delta_r1_r2"] = jnp.sum(d1 * d2) / (
+          jnp.sqrt(jnp.sum(jnp.square(d1))) * jnp.sqrt(jnp.sum(jnp.square(d2))) + 1e-6
+      )
+    if all_ent is not None:
+      diag["router_entropy_r"] = jax.lax.stop_gradient(jnp.mean(all_ent, axis=1))  # [R]
+    if all_mlr is not None:
+      diag["max_load_ratio_r"] = jax.lax.stop_gradient(jnp.max(all_mlr, axis=1))  # [R]
+    if all_rm is not None:
+      # Unweighted per-pass router metrics summary: [R] each for LB, router z, max imbalance.
+      diag["lb_loss_r"] = jax.lax.stop_gradient(jnp.sum(all_rm[:, :, 0], axis=1))
+      diag["router_z_r"] = jax.lax.stop_gradient(jnp.sum(all_rm[:, :, 1], axis=1))
+      diag["load_imbalance_r"] = jax.lax.stop_gradient(jnp.max(all_rm[:, :, 2], axis=1))
+    if all_topk is not None:
+      # Exact average pairwise Jaccard overlap of top-K routed experts across passes r_a, r_b
+      # over uniformly strided valid tokens (0 collectives inside scan; 1 scalar reduce here).
+      k_top = float(all_topk.shape[-1])
+      tok_mask = (
+          all_topk_mask[0, 0].astype(jnp.float32)
+          if all_topk_mask is not None
+          else jnp.ones(all_topk.shape[2:4], dtype=jnp.float32)
+      )
+      denom = jnp.maximum(jnp.sum(tok_mask) * float(all_topk.shape[1]), 1.0)
+
+      def _jaccard(a: jax.Array, b: jax.Array) -> jax.Array:
+        matches = jnp.sum(jnp.any(a[..., None] == b[..., None, :], axis=-1).astype(jnp.float32), axis=-1)
+        jac = matches / (2.0 * k_top - matches + 1e-6)
+        return jnp.sum(jac * tok_mask[None, :, :]) / denom
+
+      diag["router_jaccard_r0_r1"] = jax.lax.stop_gradient(_jaccard(all_topk[0], all_topk[1]))
+      if repeats >= 3:
+        diag["router_jaccard_r0_r2"] = jax.lax.stop_gradient(_jaccard(all_topk[0], all_topk[2]))
+        diag["router_jaccard_r1_r2"] = jax.lax.stop_gradient(_jaccard(all_topk[1], all_topk[2]))
+    self.sow(nnx.Intermediate, "loop_diagnostics", diag)
+    return y_final
 
   def _apply_deepseek4_scanned_blocks(
       self,

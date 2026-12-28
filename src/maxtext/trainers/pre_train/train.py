@@ -89,7 +89,7 @@ from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import train_utils
 from maxtext.utils import mllog_utils
 from maxtext.utils.gradient_accumulation import gradient_accumulation_loss_and_grad
-from maxtext.utils.vocabulary_tiling import fused_lm_head_ce_nnx_loss
+from maxtext.utils.vocabulary_tiling import fused_lm_head_ce_multi_exit_nnx_loss, fused_lm_head_ce_nnx_loss
 from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
 
 
@@ -123,8 +123,16 @@ def get_first_step(model, state):
 _OLMOE3_ROUTER_Z_LOSS_WEIGHT = 1e-5
 
 
-def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width=4):
-  """``[(global layer index, [1, width] row)]`` of the router metrics sown by OLMoE3 layers, sorted by layer.
+def _olmoe3_router_metric_rows(
+    intermediate_outputs,
+    cycle_interval,
+    width=4,
+    *,
+    num_decoder_layers: int | None = None,
+    first_num_dense_layers: int = 1,
+    loop_include_layers_0: bool = True,
+):
+  """``[(global/virtual layer index, [1, width] row)]`` of the router metrics sown by OLMoE3 layers, sorted by layer.
 
   Leaves come back in pytree (key) order, where ``layers_10`` sorts before ``layers_2``, so every row is placed by its
   global layer index, read from its path:
@@ -132,12 +140,26 @@ def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width=4):
     scanned:    ``layers_0/layer_<j>``            -> layer j (the unrolled first cycle)
                 ``scanned_blocks/layer_<j>``      -> one row per scanned cycle c: layer cycle_interval * (c + 1) + j
                 ``layers/layer_<j>`` (no peeled cycle) -> layer cycle_interval * c + j
+    looped:     ``olmoe3_loop_router_metrics``    -> [R, n_loop_moe, width] placed at virtual index
+                                                     r * stride + base_offset + idx
   """
   found = []
   for path, val in jax.tree_util.tree_leaves_with_path(intermediate_outputs):
     # DictKey / FlattenedIndexKey carry .key, GetAttrKey .name; SequenceKey (.idx) isn't a layer name.
     keys = [str(k.key) if hasattr(k, "key") else str(k.name) for k in path if hasattr(k, "key") or hasattr(k, "name")]
-    if not keys or keys[-1] != "olmoe3_router_metrics":
+    if not keys:
+      continue
+    if keys[-1] == "olmoe3_loop_router_metrics":
+      arr = val[0] if isinstance(val, tuple) else val
+      arr = jnp.asarray(arr)
+      # arr shape: [R, n_loop_moe, width]; keep pass r=0 physical rows for learning/block_01..39
+      # so looped models match 40L's exact 39 physical blocks without 3x W&B bloat or misnumbering.
+      n_moe = int(arr.shape[1])
+      base_offset = first_num_dense_layers if loop_include_layers_0 else cycle_interval
+      for m_idx in range(n_moe):
+        found.append((base_offset + m_idx, arr[0, m_idx : m_idx + 1]))
+      continue
+    if keys[-1] != "olmoe3_router_metrics":
       continue
     rows = jnp.reshape(val, (-1, width))
     block = next((int(k.rsplit("_", 1)[1]) for k in reversed(keys) if re.fullmatch(r"layers_\d+", k)), None)
@@ -152,14 +174,66 @@ def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width=4):
   return sorted(found, key=lambda item: item[0])
 
 
-def _collect_olmoe3_router_metrics(intermediate_outputs, cycle_interval, width=4):
+def _collect_olmoe3_router_metrics(
+    intermediate_outputs,
+    cycle_interval,
+    width=4,
+    *,
+    num_decoder_layers: int | None = None,
+    first_num_dense_layers: int = 1,
+    loop_include_layers_0: bool = True,
+):
   """``[moe_layers, width]`` router metrics sown by OLMoE3 layers (lb, router z, load imbalance, global imbalance,
   plus optional emo_pool_probe columns), one row per MoE layer in layer order (`_olmoe3_router_metric_rows`).
   Returns None if no layer sowed them."""
-  found = _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width)
+  found = _olmoe3_router_metric_rows(
+      intermediate_outputs,
+      cycle_interval,
+      width,
+      num_decoder_layers=num_decoder_layers,
+      first_num_dense_layers=first_num_dense_layers,
+      loop_include_layers_0=loop_include_layers_0,
+  )
   if not found:
     return None
   return jnp.concatenate([v for _, v in found], axis=0)
+
+
+def _collect_olmoe3_loop_router_totals(intermediate_outputs, width=4):
+  """Computes exact FM3 w_aux-weighted router totals ``[lb, router_z, max_imbalance, global_imbalance]``
+  across any unlooped prelude layers plus all `R` loop passes (so `lb + router_z == learning/moe_lb_loss`
+  under `moe_aux_loss_reduction='sum'` and `olmo_v8_multimodal_masking=True`).
+  Returns None when `olmoe3_loop_router_metrics` is absent (R=1 baseline).
+  """
+  loop_rm = None
+  loop_w = None
+  prelude_rows = []
+  for path, val in jax.tree_util.tree_leaves_with_path(intermediate_outputs):
+    keys = [str(k.key) if hasattr(k, "key") else str(k.name) for k in path if hasattr(k, "key") or hasattr(k, "name")]
+    if not keys:
+      continue
+    if keys[-1] == "olmoe3_loop_router_metrics":
+      loop_rm = jnp.asarray(val[0] if isinstance(val, tuple) else val, dtype=jnp.float32)
+    elif keys[-1] == "olmoe3_loop_router_w_aux":
+      loop_w = jnp.asarray(val[0] if isinstance(val, tuple) else val, dtype=jnp.float32)
+    elif keys[-1] == "olmoe3_router_metrics":
+      prelude_rows.append(jnp.reshape(jnp.asarray(val, dtype=jnp.float32), (-1, width)))
+  if loop_rm is None:
+    return None
+  if loop_w is None:
+    loop_w = jnp.ones((loop_rm.shape[0],), dtype=jnp.float32) / float(loop_rm.shape[0])
+  # loop_rm: [R, n_loop_moe, width]; loop_w: [R]
+  lb = jnp.sum(loop_w * jnp.sum(loop_rm[:, :, 0], axis=1))
+  router_z = jnp.sum(loop_w * jnp.sum(loop_rm[:, :, 1], axis=1))
+  max_imb = jnp.max(loop_rm[:, :, 2])
+  global_imb = jnp.sum(loop_w * jnp.sum(loop_rm[:, :, 3], axis=1))
+  if prelude_rows:
+    pre = jnp.concatenate(prelude_rows, axis=0)
+    lb = lb + jnp.sum(pre[:, 0])
+    router_z = router_z + jnp.sum(pre[:, 1])
+    max_imb = jnp.maximum(max_imb, jnp.max(pre[:, 2]))
+    global_imb = global_imb + jnp.sum(pre[:, 3])
+  return jnp.stack([lb, router_z, max_imb, global_imb])
 
 
 def _static_loss_cotangent(config, is_train):
@@ -344,6 +418,44 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     seq_w = jnp.where(has_vision, scale_vis, scale_txt)[:, None]
     data = dict(data, loss_weights=active_lw * seq_w)
 
+  loop_exit_xent_sums = None
+  loop_exit_z_sums = None
+  loop_repeats = int(getattr(config, "olmoe3_loop_repeats", 1))
+  loop_exit_states = None
+  if loop_repeats > 1 and not is_block_diffusion:
+    loop_exit_tuple = maxtext_utils.get_nested_value(intermediate_outputs, ("decoder", "loop_exit_hidden_states"))
+    if loop_exit_tuple is not None:
+      loop_exit_states = loop_exit_tuple[0]
+
+  def _logits_ce_and_z(step_logits):
+    one_hot_targets = jax.nn.one_hot(data["targets"], config.vocab_size)
+    xent, z_l = max_utils.cross_entropy_with_logits(step_logits, one_hot_targets, z_loss=config.z_loss_multiplier)
+    xent = sharding.maybe_shard_with_logical(
+        xent,
+        ("activation_embed_and_logits_batch", "activation_length"),
+        model.mesh,
+        config.shard_mode,
+        debug_sharding=config.debug_sharding,
+    )
+    z_l = sharding.maybe_shard_with_logical(
+        z_l,
+        ("activation_embed_and_logits_batch", "activation_length"),
+        model.mesh,
+        config.shard_mode,
+        debug_sharding=config.debug_sharding,
+    )
+    if is_block_diffusion:
+      xent = xent * targets_loss_mask
+      z_l = z_l * targets_loss_mask
+    elif "loss_weights" in data and data["loss_weights"] is not None:
+      token_weights = data["loss_weights"].astype(jnp.float32) * (data["targets_segmentation"] != 0)
+      xent = xent * token_weights
+      z_l = z_l * token_weights
+    else:
+      xent = xent * (data["targets_segmentation"] != 0)
+      z_l = z_l * (data["targets_segmentation"] != 0)
+    return jnp.sum(xent), jnp.sum(z_l)
+
   is_dense_warmup = config.use_indexer and config.indexer_loss_scaling_factor > 0.0 and not config.indexer_sparse_training
   if is_dense_warmup and is_train:
     # In Dense Warm-up stage, we skip main model loss calculation for efficiency.
@@ -352,6 +464,45 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     # there is no indexer loss either and the total objective would be zero.
     xent_sum = 0.0
     total_z_loss = 0.0
+  elif loop_exit_states is not None:
+    # FM4 Ouro early-exit supervision across all R passes (normalized sum(w_r) == 1.0 for train;
+    # eval reports final pass R=3 as primary lm_loss while logging all per-pass exits).
+    exit_weights = olmoe3.resolve_olmoe3_loop_exit_weights(config)
+    use_fused_ce = bool(getattr(config, "fused_lm_head_ce", False))
+    use_vocab_tiling = (not use_fused_ce) and (config.num_vocab_tiling > 1)
+    deterministic_head = (not config.enable_dropout) if is_train else True
+    head_mode = model.model_mode
+    if use_fused_ce:
+      # Single batched shard_map + Pallas kernel call across all R exits (1x all-gather, 1x dw, 1x reduce-scatter).
+      loop_exit_xent_sums, loop_exit_z_sums = fused_lm_head_ce_multi_exit_nnx_loss(
+          model, loop_exit_states, data, config, is_train
+      )
+      per_r_xent = [loop_exit_xent_sums[r_idx] for r_idx in range(loop_repeats)]
+      per_r_z = [loop_exit_z_sums[r_idx] for r_idx in range(loop_repeats)]
+    else:
+      per_r_xent = []
+      per_r_z = []
+      for r_idx in range(loop_repeats):
+        h_r = loop_exit_states[r_idx]
+        if use_vocab_tiling:
+          xr, zr = vocab_tiling_nnx_loss(model, h_r, data, config, is_train)
+        else:
+          logits_r = (
+              logits
+              if (r_idx == loop_repeats - 1 and logits is not None)
+              else model.decoder.apply_output_head(model.token_embedder, h_r, deterministic_head, head_mode)
+          )
+          xr, zr = _logits_ce_and_z(logits_r)
+        per_r_xent.append(xr)
+        per_r_z.append(zr)
+      loop_exit_xent_sums = jnp.stack(per_r_xent, axis=0)
+      loop_exit_z_sums = jnp.stack(per_r_z, axis=0)
+    if is_train:
+      xent_sum = sum(w * x for w, x in zip(exit_weights, per_r_xent))
+      total_z_loss = sum(w * z for w, z in zip(exit_weights, per_r_z))
+    else:
+      xent_sum = per_r_xent[-1]
+      total_z_loss = per_r_z[-1]
   elif getattr(config, "fused_lm_head_ce", False) and not is_block_diffusion:
     hidden_state_key = ("decoder", "hidden_states")
     hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
@@ -368,37 +519,7 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
           target_positions,
           data["targets_segmentation"] != 0,
       )
-    one_hot_targets = jax.nn.one_hot(data["targets"], config.vocab_size)
-    xent, z_loss = max_utils.cross_entropy_with_logits(logits, one_hot_targets, z_loss=config.z_loss_multiplier)
-
-    xent = sharding.maybe_shard_with_logical(
-        xent,
-        ("activation_embed_and_logits_batch", "activation_length"),
-        model.mesh,
-        config.shard_mode,
-        debug_sharding=config.debug_sharding,
-    )
-    z_loss = sharding.maybe_shard_with_logical(
-        z_loss,
-        ("activation_embed_and_logits_batch", "activation_length"),
-        model.mesh,
-        config.shard_mode,
-        debug_sharding=config.debug_sharding,
-    )
-
-    if is_block_diffusion:
-      xent = xent * targets_loss_mask
-      z_loss = z_loss * targets_loss_mask
-    elif "loss_weights" in data and data["loss_weights"] is not None:
-      token_weights = data["loss_weights"].astype(jnp.float32) * (data["targets_segmentation"] != 0)
-      xent = xent * token_weights
-      z_loss = z_loss * token_weights
-    else:
-      xent = xent * (data["targets_segmentation"] != 0)
-      z_loss = z_loss * (data["targets_segmentation"] != 0)
-
-    xent_sum = jnp.sum(xent)
-    total_z_loss = jnp.sum(z_loss)
+    xent_sum, total_z_loss = _logits_ce_and_z(logits)
 
   if is_block_diffusion:
     assert targets_loss_mask is not None
@@ -521,18 +642,38 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     intermediate_outputs["logits"] = logits
 
   router_metrics = None
+  router_metrics_loop_totals = None
   masked_instance_fraction = None
   if getattr(config, "olmoe3_router_metrics", False) and is_train:
+    rm_width = 4 + olmoe3.emo_pool_probe_width(config)
     router_metrics = _collect_olmoe3_router_metrics(
-        intermediate_outputs, config.inhomogeneous_layer_cycle_interval, 4 + olmoe3.emo_pool_probe_width(config)
+        intermediate_outputs,
+        config.inhomogeneous_layer_cycle_interval,
+        rm_width,
+        num_decoder_layers=config.num_decoder_layers,
+        first_num_dense_layers=config.first_num_dense_layers,
+        loop_include_layers_0=bool(getattr(config, "olmoe3_loop_include_layers_0", True)),
     )
+    if loop_repeats > 1:
+      router_metrics_loop_totals = _collect_olmoe3_loop_router_totals(intermediate_outputs, rm_width)
     # OLMo-core's "masked instances (%)" (a fraction): rows the repetition filter masked out entirely.
     masked_instance_fraction = jnp.mean(jnp.all(data["targets_segmentation"] == 0, axis=-1).astype(jnp.float32))
+
+  loop_diag_tuple = (
+      maxtext_utils.get_nested_value(intermediate_outputs, ("decoder", "loop_diagnostics"))
+      if loop_repeats > 1
+      else None
+  )
+  loop_diagnostics = loop_diag_tuple[0] if loop_diag_tuple is not None else None
 
   aux = {
       "intermediate_outputs": intermediate_outputs,
       "router_metrics": router_metrics,
+      "router_metrics_loop_totals": router_metrics_loop_totals,
       "masked_instance_fraction": masked_instance_fraction,
+      "loop_diagnostics": loop_diagnostics,
+      "loop_exit_xent_sums": loop_exit_xent_sums,
+      "loop_exit_z_sums": loop_exit_z_sums,
       "xent_sum": xent_sum,
       "z_loss": total_z_loss,
       "total_weights": total_weights,
@@ -835,27 +976,37 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if config.gradient_clipping_threshold > 0:
     if getattr(config, "olmo_per_component_grad_clip", False):
       grads = raw_grads
+      is_looped = int(getattr(config, "olmoe3_loop_repeats", 1)) > 1
+
+      def _is_loop_scalar(s: str) -> bool:
+        return ("loop_adapters" in s) and ("loop_adapters/gate" not in s)
+
       # Match OLMo-core MultimodalOLMoDDPOptimizer._logical_grad_clip_groups(): when train_embedding_rows
       # is set (8K Bridge / 8K Joint), lm.embeddings is assigned to scheduler_name="connector" and clipped
       # jointly with connector.*; when unset (256K MT+LC), embeddings has its own scheduler/clip group.
-      clip_preds = (
-          (
-              lambda s: ("OLMo35VisionConnector" in s) or ("token_embedder" in s),
-              lambda s: "OLMo35VisionEncoder" in s,
-              lambda s: ("OLMo35VisionConnector" not in s)
-              and ("OLMo35VisionEncoder" not in s)
-              and ("token_embedder" not in s),
-          )
-          if (row_range and len(row_range) == 2)
-          else (
-              lambda s: "OLMo35VisionConnector" in s,
-              lambda s: "OLMo35VisionEncoder" in s,
-              lambda s: "token_embedder" in s,
-              lambda s: ("OLMo35VisionConnector" not in s)
-              and ("OLMo35VisionEncoder" not in s)
-              and ("token_embedder" not in s),
-          )
+      # When looped (R > 1), scalar/vector loop_adapters get their own clip group so O(1-10) gate grads
+      # never over-clip the 72.58B LM trunk (loop_adapters/gate/* stays in the LM trunk group).
+      is_lm_trunk = lambda s: (
+          ("OLMo35VisionConnector" not in s)
+          and ("OLMo35VisionEncoder" not in s)
+          and ("token_embedder" not in s)
+          and (not is_looped or not _is_loop_scalar(s))
       )
+      if row_range and len(row_range) == 2:
+        clip_preds = [
+            lambda s: ("OLMo35VisionConnector" in s) or ("token_embedder" in s),
+            lambda s: "OLMo35VisionEncoder" in s,
+            is_lm_trunk,
+        ]
+      else:
+        clip_preds = [
+            lambda s: "OLMo35VisionConnector" in s,
+            lambda s: "OLMo35VisionEncoder" in s,
+            lambda s: "token_embedder" in s,
+            is_lm_trunk,
+        ]
+      if is_looped:
+        clip_preds.append(_is_loop_scalar)
       for group_pred in clip_preds:
         group_tree = jax.tree_util.tree_map_with_path(
             lambda p, g, pred=group_pred: g if pred(jax.tree_util.keystr(p, simple=True, separator="/")) else jnp.zeros_like(g),
@@ -973,15 +1124,25 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     lb_weight = config.load_balance_loss_weight
     lb, router_z, imbalance, global_imbalance = (router_metrics[:, i] for i in range(4))
     emo_probe = router_metrics[:, 4:]  # emo_pool_probe: [layers, choices + 2], or no columns
-    # Totals as OLMo-core forms them from the per-block values: max over blocks for load imbalance, sum for the
-    # rest (its "global load imbalance" total is the sum of the per-block ratios).
-    extra_metrics["learning/load_balancing_loss"] = jnp.sum(lb)
+    loop_totals = aux.get("router_metrics_loop_totals")
+    if loop_totals is not None:
+      total_lb, total_rz, max_imb, total_gimb = (loop_totals[i] for i in range(4))
+    else:
+      total_lb, total_rz, max_imb, total_gimb = (
+          jnp.sum(lb),
+          jnp.sum(router_z),
+          jnp.max(imbalance),
+          jnp.sum(global_imbalance),
+      )
+    # Totals as OLMo-core forms them from the per-block values (FM3 w_aux-weighted when looped so
+    # learning/load_balancing_loss + learning/router_z_loss == learning/moe_lb_loss).
+    extra_metrics["learning/load_balancing_loss"] = total_lb
     if lb_weight > 0:  # the layers only sow these with a positive weight; guard the division regardless
-      extra_metrics["learning/load_balancing_loss_unscaled"] = jnp.sum(lb) / lb_weight
-    extra_metrics["learning/router_z_loss"] = jnp.sum(router_z)
-    extra_metrics["learning/router_z_loss_unscaled"] = jnp.sum(router_z) / _OLMOE3_ROUTER_Z_LOSS_WEIGHT
-    extra_metrics["learning/load_imbalance"] = jnp.max(imbalance)
-    extra_metrics["learning/global_load_imbalance"] = jnp.sum(global_imbalance)
+      extra_metrics["learning/load_balancing_loss_unscaled"] = total_lb / lb_weight
+    extra_metrics["learning/router_z_loss"] = total_rz
+    extra_metrics["learning/router_z_loss_unscaled"] = total_rz / _OLMOE3_ROUTER_Z_LOSS_WEIGHT
+    extra_metrics["learning/load_imbalance"] = max_imb
+    extra_metrics["learning/global_load_imbalance"] = total_gimb
     if router_imbalance_on is not None:  # the logger drops the imbalance metrics on steps that didn't compute them
       extra_metrics[metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY] = router_imbalance_on.astype(jnp.float32)
     for i in range(router_metrics.shape[0]):
@@ -999,6 +1160,58 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
           extra_metrics[f"{block}/emo_pool_share_{size}"] = emo_probe[i, j]
         extra_metrics[f"{block}/emo_pool_kept_mismatch"] = emo_probe[i, -2]
         extra_metrics[f"{block}/emo_pool_fingerprint"] = emo_probe[i, -1]
+  loop_diag = aux.get("loop_diagnostics")
+  if loop_diag is not None:
+    extra_metrics["loop/h_rms_entry"] = loop_diag["h_rms_entry"]
+    for r_idx in range(int(loop_diag["h_rms_r"].shape[0])):
+      extra_metrics[f"loop/h_rms_r{r_idx}"] = loop_diag["h_rms_r"][r_idx]
+      extra_metrics[f"loop/rel_delta_r{r_idx}"] = loop_diag["rel_delta_r"][r_idx]
+      extra_metrics[f"loop/w_aux_r{r_idx}"] = loop_diag["w_aux_r"][r_idx]
+      if "router_entropy_r" in loop_diag:
+        extra_metrics[f"loop/router_entropy_r{r_idx}"] = loop_diag["router_entropy_r"][r_idx]
+      if "max_load_ratio_r" in loop_diag:
+        extra_metrics[f"loop/max_load_ratio_r{r_idx}"] = loop_diag["max_load_ratio_r"][r_idx]
+      if "lb_loss_r" in loop_diag:
+        extra_metrics[f"loop/r{r_idx}/lb_loss"] = loop_diag["lb_loss_r"][r_idx]
+      if "router_z_r" in loop_diag:
+        extra_metrics[f"loop/r{r_idx}/router_z"] = loop_diag["router_z_r"][r_idx]
+      if "load_imbalance_r" in loop_diag:
+        # Ends with "load_imbalance" so drop_uncomputed_router_imbalance drops it on non-computed steps.
+        extra_metrics[f"loop/r{r_idx}/load_imbalance"] = loop_diag["load_imbalance_r"][r_idx]
+    for e_idx in range(int(loop_diag["tanh_gamma_rms"].shape[0])):
+      r_num = e_idx + 1
+      extra_metrics[f"loop/tanh_gamma_r{r_num}_rms"] = loop_diag["tanh_gamma_rms"][e_idx]
+      extra_metrics[f"loop/gamma_r{r_num}_neg_frac"] = loop_diag["gamma_neg_frac"][e_idx]
+      extra_metrics[f"loop/beta_anchor_r{r_num}_rms"] = loop_diag["beta_anchor_rms"][e_idx]
+    for k in ("gamma_1_2_rel_diff", "cos_delta_r1_r2", "router_jaccard_r0_r1", "router_jaccard_r0_r2", "router_jaccard_r1_r2"):
+      if k in loop_diag:
+        extra_metrics[f"loop/{k}"] = loop_diag[k]
+    if aux.get("loop_exit_xent_sums") is not None:
+      exit_xent = aux["loop_exit_xent_sums"]
+      exit_z = aux["loop_exit_z_sums"]
+      for r_idx in range(int(exit_xent.shape[0])):
+        extra_metrics[f"loop/ce_r{r_idx}"] = (exit_xent[r_idx] - exit_z[r_idx]) / (total_weights + EPS)
+      extra_metrics["loop/ce_gain_r0_to_last"] = (
+          (exit_xent[0] - exit_z[0]) - (exit_xent[-1] - exit_z[-1])
+      ) / (total_weights + EPS)
+    # Separate FP32 pre-clip grad norms for backbone, loop_scalars, and loop_routers (filtered leaves only).
+    def _group_grad_norm(pred):
+      leaves = [
+          g
+          for p, g in jax.tree_util.tree_leaves_with_path(raw_grads)
+          if hasattr(g, "dtype")
+          and jnp.issubdtype(g.dtype, jnp.inexact)
+          and pred(jax.tree_util.keystr(p, simple=True, separator="/"))
+      ]
+      if not leaves:
+        return jnp.float32(0.0)
+      return jnp.sqrt(sum((jnp.sum(jnp.square(g.astype(jnp.float32))) for g in leaves), jnp.float32(0.0)))
+
+    extra_metrics["grad_norm/loop_scalars"] = _group_grad_norm(
+        lambda s: ("loop_adapters" in s) and ("loop_adapters/gate" not in s)
+    )
+    extra_metrics["grad_norm/loop_routers"] = _group_grad_norm(lambda s: "loop_adapters/gate" in s)
+    extra_metrics["grad_norm/backbone"] = _group_grad_norm(lambda s: "loop_adapters" not in s)
   scalar_metrics = {
       "learning/loss": loss,
       "learning/lm_loss": lm_loss,
@@ -1116,6 +1329,16 @@ def eval_step(model, config, state, data, dropout_rng=None):
     metrics["has_moe_overflow"] = aux.get("has_moe_overflow", False)
   if config.moe_dropless_fallback == "layer":
     metrics["scalar"]["evaluation/moe_dropless_fallback_layers"] = aux["moe_dropless_fallback_layers"]
+  if aux.get("loop_exit_xent_sums") is not None:
+    exit_xent = aux["loop_exit_xent_sums"]
+    exit_z = aux["loop_exit_z_sums"]
+    for r_idx in range(int(exit_xent.shape[0])):
+      metrics["scalar"][f"evaluation/loop_exit_xent_sum_r{r_idx}"] = exit_xent[r_idx]
+      metrics["scalar"][f"evaluation/loop_exit_z_sum_r{r_idx}"] = exit_z[r_idx]
+      metrics["scalar"][f"evaluation/loop/ce_r{r_idx}"] = (exit_xent[r_idx] - exit_z[r_idx]) / (total_weights + EPS)
+    metrics["scalar"]["evaluation/loop/ce_gain_r0_to_last"] = (
+        (exit_xent[0] - exit_z[0]) - (exit_xent[-1] - exit_z[-1])
+    ) / (total_weights + EPS)
 
   return metrics
 

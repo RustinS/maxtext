@@ -60,6 +60,10 @@ def get_adamw_mask(config):
     patterns.extend(["OLMo35VisionEncoder", "OLMo35VisionConnector"])
   if getattr(config, "olmo_trainable_embedding_row_range", None) or getattr(config, "olmo_embedding_lr_scale", 1.0) != 1.0:
     patterns.append("token_embedder")
+  if int(getattr(config, "olmoe3_loop_repeats", 1)) > 1:
+    # Exempt scalar/vector loop_adapters (gates, anchor, norms, KDA/ssmax deltas) from weight decay,
+    # while intentionally keeping weight decay active on loop_adapters/gate/* MoE router matrices.
+    patterns.append(r"loop_adapters/(gamma|beta_anchor|e_loop|norm_|delta_)")
   return _get_path_mask_fn(patterns, match_returns_true=False)
 
 
@@ -69,9 +73,13 @@ def _get_olmo35_connector_wd_mask():
 
 
 def _scale_olmo35_vision_updates(
-    vis_scale: float, conn_scale: float, emb_scale: float = 1.0
+    vis_scale: float,
+    conn_scale: float,
+    emb_scale: float = 1.0,
+    loop_adapter_scale: float = 1.0,
+    loop_router_scale: float = 1.0,
 ) -> optax.GradientTransformation:
-  """Scales parameter updates for OLMo35VisionEncoder, OLMo35VisionConnector, and token_embedder (all wd=0)."""
+  """Scales parameter updates for OLMo35VisionEncoder, OLMo35VisionConnector, token_embedder, and loop_adapters."""
 
   def init_fn(params):
     del params
@@ -90,11 +98,84 @@ def _scale_olmo35_vision_updates(
         return u if vis_scale == 1.0 else (u * jnp.asarray(vis_scale, dtype=u.dtype))
       if "token_embedder" in p_str:
         return u if emb_scale == 1.0 else (u * jnp.asarray(emb_scale, dtype=u.dtype))
+      if "loop_adapters/gate" in p_str:
+        return u if loop_router_scale == 1.0 else (u * jnp.asarray(loop_router_scale, dtype=u.dtype))
+      if "loop_adapters" in p_str:
+        return u if loop_adapter_scale == 1.0 else (u * jnp.asarray(loop_adapter_scale, dtype=u.dtype))
       return u
 
     return jax.tree_util.tree_map_with_path(_scale_leaf, updates), state
 
   return optax.GradientTransformation(init_fn, update_fn)
+
+
+def _make_olmo35_loop_adapter_schedule(
+    base_schedule: optax.Schedule,
+    peak_lr: float,
+    scale: float,
+    adapter_warmup_steps: int,
+    base_warmup_steps: int,
+    offset: int = 1,
+) -> optax.Schedule:
+  """Fast linear warmup over `adapter_warmup_steps` then tracks exact `base_schedule` decay ratio.
+
+  When `adapter_warmup_steps <= base_warmup_steps` (standard), ramps to `peak_lr * scale` over
+  `adapter_warmup_steps`, holds plateau through `base_warmup_steps`, and seamlessly follows
+  `base_schedule(step) * scale` afterwards. When `adapter_warmup_steps > base_warmup_steps`
+  (or `base_warmup_steps == 0`), caps `fast_warm` by `base_ratio` after `handoff_step` so the
+  curve remains continuous with zero step jump.
+  """
+  eff_peak = max(float(peak_lr), 1e-12)
+  warm_steps = float(max(int(adapter_warmup_steps), 1))
+  handoff_step = float(max(int(base_warmup_steps) - int(offset), 0))
+  off_f = float(max(int(offset), 0))
+  scaled_peak = float(peak_lr) * float(scale)
+
+  def _sched(step):
+    s = jnp.asarray(step, dtype=jnp.float32)
+    fast_warm = jnp.minimum((s + off_f) / warm_steps, 1.0)
+    base_lr = base_schedule(step) if callable(base_schedule) else base_schedule
+    base_ratio = jnp.asarray(base_lr, dtype=jnp.float32) / eff_peak
+    ratio = jnp.where(s < handoff_step, fast_warm, jnp.minimum(fast_warm, base_ratio))
+    return jnp.asarray(scaled_peak, dtype=jnp.float32) * ratio
+
+  return _sched
+
+
+def _build_olmo35_adamw_group_schedule_opt(
+    config,
+    conn_wd: float,
+    base_schedule: optax.Schedule,
+    vis_schedule: optax.Schedule,
+    conn_schedule: optax.Schedule,
+    emb_schedule: optax.Schedule,
+    loop_adapter_schedule: optax.Schedule | None = None,
+    loop_router_schedule: optax.Schedule | None = None,
+) -> optax.GradientTransformation:
+  """Builds AdamW + decoupled WD + per-group LR schedules without `optax.multi_transform`."""
+  chain_steps = [
+      optax.scale_by_adam(
+          b1=config.adam_b1,
+          b2=config.adam_b2,
+          eps=config.adam_eps,
+          eps_root=config.adam_eps_root,
+          mu_dtype=config.mu_dtype,
+      ),
+      optax.add_decayed_weights(config.adam_weight_decay, mask=get_adamw_mask(config)),
+  ]
+  if conn_wd > 0.0:
+    chain_steps.append(optax.add_decayed_weights(conn_wd, mask=_get_olmo35_connector_wd_mask()))
+  chain_steps.append(
+      _scale_by_olmo35_group_schedules(
+          base_schedule,
+          vis_schedule,
+          conn_schedule,
+          emb_schedule,
+          loop_adapter_schedule=loop_adapter_schedule,
+          loop_router_schedule=loop_router_schedule,
+      )
+  )
+  return optax.chain(*chain_steps)
 
 
 def _make_olmo35_cosine_schedule(
@@ -142,6 +223,8 @@ def _scale_by_olmo35_group_schedules(
     vis_schedule: optax.Schedule,
     conn_schedule: optax.Schedule,
     emb_schedule: optax.Schedule,
+    loop_adapter_schedule: optax.Schedule | None = None,
+    loop_router_schedule: optax.Schedule | None = None,
 ) -> optax.GradientTransformation:
   """Per-group learning rate schedule scaling with ``ScaleByScheduleState`` matching ``optax.adamw``."""
 
@@ -156,6 +239,16 @@ def _scale_by_olmo35_group_schedules(
     vis_lr = -1.0 * (vis_schedule(count) if callable(vis_schedule) else vis_schedule)
     conn_lr = -1.0 * (conn_schedule(count) if callable(conn_schedule) else conn_schedule)
     emb_lr = -1.0 * (emb_schedule(count) if callable(emb_schedule) else emb_schedule)
+    la_lr = (
+        -1.0 * (loop_adapter_schedule(count) if callable(loop_adapter_schedule) else loop_adapter_schedule)
+        if loop_adapter_schedule is not None
+        else base_lr
+    )
+    lr_lr = (
+        -1.0 * (loop_router_schedule(count) if callable(loop_router_schedule) else loop_router_schedule)
+        if loop_router_schedule is not None
+        else base_lr
+    )
 
     def _apply_lr(path, u):
       if u is None:
@@ -167,6 +260,10 @@ def _scale_by_olmo35_group_schedules(
         return u * jnp.asarray(vis_lr, dtype=u.dtype)
       if "token_embedder" in p_str:
         return u * jnp.asarray(emb_lr, dtype=u.dtype)
+      if "loop_adapters/gate" in p_str:
+        return u * jnp.asarray(lr_lr, dtype=u.dtype)
+      if "loop_adapters" in p_str:
+        return u * jnp.asarray(la_lr, dtype=u.dtype)
       return u * jnp.asarray(base_lr, dtype=u.dtype)
 
     new_updates = jax.tree_util.tree_map_with_path(_apply_lr, updates)
@@ -348,6 +445,16 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
   vis_cos_alpha = float(getattr(config, "olmo_vision_lr_cosine_alpha_f", -1.0))
   conn_wd = float(getattr(config, "olmo_connector_weight_decay", 0.0)) if is_olmo_mm else 0.0
 
+  is_olmo_looped = int(getattr(config, "olmoe3_loop_repeats", 1)) > 1
+  loop_adapter_scale = float(getattr(config, "olmo_loop_adapter_lr_scale", 1.0)) if is_olmo_looped else 1.0
+  loop_router_scale = float(getattr(config, "olmo_loop_router_lr_scale", 1.0)) if is_olmo_looped else 1.0
+  loop_adapter_warmup = int(getattr(config, "olmo_loop_adapter_warmup_steps", 0)) if is_olmo_looped else 0
+  use_loop_group_sched = is_olmo_looped and loop_adapter_warmup > 0
+  if use_loop_group_sched and config.opt_type != "adamw":
+    raise ValueError(
+        f"olmo_loop_adapter_warmup_steps={loop_adapter_warmup} requires opt_type='adamw', got {config.opt_type!r}."
+    )
+
   if getattr(config, "completedp_base_model_name", ""):
     completedp.check_supported(config)
     base = olmoe3_roles.load_base_config(config.completedp_base_model_name)
@@ -361,7 +468,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
     vis_scale = float(getattr(config, "olmo_vision_lr_scale", 0.02))
     conn_scale = float(getattr(config, "olmo_connector_lr_scale", 0.2))
     emb_scale = float(getattr(config, "olmo_embedding_lr_scale", 0.2))
-    base_warmup = int(round(config.learning_rate_schedule_steps * config.warmup_steps_fraction))
+    base_warmup = int(config.learning_rate_schedule_steps * config.warmup_steps_fraction)
     conn_warmup = int(getattr(config, "olmo_connector_warmup_steps", -1))
     if conn_warmup <= 0:
       conn_warmup = base_warmup
@@ -396,20 +503,49 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         offset=offset,
         hold_final_lr=hold_final,
     )
-    chain_steps = [
-        optax.scale_by_adam(
-            b1=config.adam_b1,
-            b2=config.adam_b2,
-            eps=config.adam_eps,
-            eps_root=config.adam_eps_root,
-            mu_dtype=config.mu_dtype,
-        ),
-        optax.add_decayed_weights(config.adam_weight_decay, mask=get_adamw_mask(config)),
-    ]
-    if conn_wd > 0.0:
-      chain_steps.append(optax.add_decayed_weights(conn_wd, mask=_get_olmo35_connector_wd_mask()))
-    chain_steps.append(_scale_by_olmo35_group_schedules(learning_rate_schedule, vis_sched, conn_sched, emb_sched))
-    base_opt = optax.chain(*chain_steps)
+    loop_adapter_sched = (
+        _make_olmo35_loop_adapter_schedule(
+            learning_rate_schedule, config.learning_rate, loop_adapter_scale, loop_adapter_warmup, base_warmup, offset=offset
+        )
+        if use_loop_group_sched
+        else (lambda s, sc=loop_adapter_scale: learning_rate_schedule(s) * sc)
+    )
+    loop_router_sched = lambda s, sc=loop_router_scale: learning_rate_schedule(s) * sc
+    base_opt = _build_olmo35_adamw_group_schedule_opt(
+        config,
+        conn_wd,
+        learning_rate_schedule,
+        vis_sched,
+        conn_sched,
+        emb_sched,
+        loop_adapter_schedule=loop_adapter_sched if is_olmo_looped else None,
+        loop_router_schedule=loop_router_sched if is_olmo_looped else None,
+    )
+  elif config.opt_type == "adamw" and use_loop_group_sched:
+    # Fast-warmup group schedule for looped scalar/vector adapters without optax.multi_transform
+    # (preserves standard ScaleByScheduleState for ZeRO-1 mu_lookup and avoids 0/0 division at step 0).
+    vis_scale = float(getattr(config, "olmo_vision_lr_scale", 0.1)) if is_olmo_mm else 1.0
+    conn_scale = float(getattr(config, "olmo_connector_lr_scale", 2.0)) if is_olmo_mm else 1.0
+    emb_scale = float(getattr(config, "olmo_embedding_lr_scale", 1.0)) if is_olmo_mm else 1.0
+    base_warmup = int(config.learning_rate_schedule_steps * config.warmup_steps_fraction)
+    offset = int(getattr(config, "warmup_step_offset", 0))
+    vis_sched = lambda s, sc=vis_scale: learning_rate_schedule(s) * sc
+    conn_sched = lambda s, sc=conn_scale: learning_rate_schedule(s) * sc
+    emb_sched = lambda s, sc=emb_scale: learning_rate_schedule(s) * sc
+    loop_adapter_sched = _make_olmo35_loop_adapter_schedule(
+        learning_rate_schedule, config.learning_rate, loop_adapter_scale, loop_adapter_warmup, base_warmup, offset=offset
+    )
+    loop_router_sched = lambda s, sc=loop_router_scale: learning_rate_schedule(s) * sc
+    base_opt = _build_olmo35_adamw_group_schedule_opt(
+        config,
+        conn_wd,
+        learning_rate_schedule,
+        vis_sched,
+        conn_sched,
+        emb_sched,
+        loop_adapter_schedule=loop_adapter_sched,
+        loop_router_schedule=loop_router_sched,
+    )
   elif config.opt_type == "adamw":
     # Create AdamW Optimizer following Llama2's training details, see https://arxiv.org/pdf/2307.09288.pdf section 2.2
     if conn_wd > 0.0:
@@ -504,12 +640,26 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
   else:
     raise ValueError(f"{config.opt_type=} is not a supported.")
 
-  if is_olmo_mm and not getattr(config, "completedp_base_model_name", "") and vis_cos_alpha < 0.0:
-    vis_scale = float(getattr(config, "olmo_vision_lr_scale", 0.1))
-    conn_scale = float(getattr(config, "olmo_connector_lr_scale", 2.0))
-    emb_scale = float(getattr(config, "olmo_embedding_lr_scale", 1.0))
-    if vis_scale != 1.0 or conn_scale != 1.0 or emb_scale != 1.0:
-      base_opt = optax.chain(base_opt, _scale_olmo35_vision_updates(vis_scale, conn_scale, emb_scale))
+  if (
+      (is_olmo_mm or is_olmo_looped)
+      and not getattr(config, "completedp_base_model_name", "")
+      and vis_cos_alpha < 0.0
+      and not use_loop_group_sched
+  ):
+    vis_scale = float(getattr(config, "olmo_vision_lr_scale", 0.1)) if is_olmo_mm else 1.0
+    conn_scale = float(getattr(config, "olmo_connector_lr_scale", 2.0)) if is_olmo_mm else 1.0
+    emb_scale = float(getattr(config, "olmo_embedding_lr_scale", 1.0)) if is_olmo_mm else 1.0
+    if (
+        vis_scale != 1.0
+        or conn_scale != 1.0
+        or emb_scale != 1.0
+        or loop_adapter_scale != 1.0
+        or loop_router_scale != 1.0
+    ):
+      base_opt = optax.chain(
+          base_opt,
+          _scale_olmo35_vision_updates(vis_scale, conn_scale, emb_scale, loop_adapter_scale, loop_router_scale),
+      )
 
   if getattr(config, "skip_step_on_spikes", False):
     base_opt = skip_step_on_spikes(

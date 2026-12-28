@@ -71,7 +71,7 @@ from maxtext.layers.normalizations import RMSNorm
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.models import olmoe3_roles
 from maxtext.utils import max_utils
-from maxtext.utils.sharding import mesh_axes_for_dim
+from maxtext.utils.sharding import get_logical_axis_rules, mesh_axes_for_dim
 
 # The reference uses a separate, looser epsilon for the KDA output norm than for
 # the block RMSNorms (kda_norm_eps=1e-5 vs rms_norm_eps=1e-6). Kept as a module
@@ -87,6 +87,29 @@ def emo_pool_probe_width(config):
   """emo_pool_probe's values per MoE layer: the document share of each pool choice, the fraction of tokens whose kept
   expert count differs from their document's drawn pool, and a 24-bit fingerprint of the drawn table."""
   return len(config.emo_document_expert_pool_choices or ()) + 2 if getattr(config, "emo_pool_probe", False) else 0
+
+
+def active_dim_spec(mesh: Mesh, logical_axis: str | None, rules, dim_size: int):
+  """Returns the active mesh-axis PartitionSpec entry for one tensor dimension, respecting active axis rules."""
+  if logical_axis is None:
+    return None
+  eff_rules = get_logical_axis_rules() or rules
+  raw = nn.logical_to_mesh_axes((logical_axis,), eff_rules)[0]
+  axes = tuple(a for a in mesh_axes_for_dim(raw) if mesh.shape.get(a, 1) > 1)
+  if not axes:
+    return None
+  kept = []
+  rem = int(dim_size)
+  for a in axes:
+    sz = int(mesh.shape[a])
+    if rem % sz == 0:
+      kept.append(a)
+      rem //= sz
+    else:
+      break
+  if not kept:
+    return None
+  return kept[0] if len(kept) == 1 else tuple(kept)
 
 # Set while tracing an eval program that should route on the EMO eval pool. MaxText calls the model the same way in
 # train and eval steps (and enable_dropout is off in training too), so the eval step says so explicitly.
@@ -559,16 +582,32 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     # Quantized kernels go through DenseGeneral's own dot_general, so they stay separate.
     self.fused_input_proj = bool(cfg.kda_fused_input_proj) and quant is None
 
+  def _effective_decay_params(
+      self,
+      delta_A_log: None | jnp.ndarray = None,
+      delta_dt_bias: None | jnp.ndarray = None,
+  ) -> tuple[jnp.ndarray, jnp.ndarray]:
+    a_log = self.A_log[...]
+    if delta_A_log is not None:
+      a_log = a_log + jnp.asarray(delta_A_log, a_log.dtype)
+    dt_bias = self.dt_bias[...]
+    if delta_dt_bias is not None:
+      dt_bias = dt_bias + jnp.asarray(delta_dt_bias, dt_bias.dtype)
+    return a_log, dt_bias
+
   def __call__(
       self,
       x: jnp.ndarray,
       decoder_segment_ids: None | jnp.ndarray = None,
       *,
       olmo_v8_meta: None | dict[str, Any] = None,
+      delta_A_log: None | jnp.ndarray = None,
+      delta_dt_bias: None | jnp.ndarray = None,
   ) -> jnp.ndarray:
     batch, seq_len, _ = x.shape
     heads, dk, dv = self.num_heads, self.head_k_dim, self.head_v_dim
     branch_plan = _extract_kda_branch_plan(olmo_v8_meta)
+    a_log_eff, dt_bias_eff = self._effective_decay_params(delta_A_log, delta_dt_bias)
 
     # An fp32 conv weight otherwise promotes q/k/v (and their kernel residuals) to fp32.
     cast = self.config.kda_conv_in_compute_dtype
@@ -601,9 +640,24 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
           cp_axis,
           cp_size,
           branch_plan=branch_plan,
+          a_log_eff=a_log_eff,
+          dt_bias_eff=dt_bias_eff,
       )
     if branch_plan is None and self._use_flat_head_layout(seq_len):
-      return self._flat_head_forward(q_in, k_in, v_in, f_in, g_in, b_in, q_conv, k_conv, v_conv, decoder_segment_ids)
+      return self._flat_head_forward(
+          q_in,
+          k_in,
+          v_in,
+          f_in,
+          g_in,
+          b_in,
+          q_conv,
+          k_conv,
+          v_conv,
+          decoder_segment_ids,
+          a_log_eff=a_log_eff,
+          dt_bias_eff=dt_bias_eff,
+      )
     if branch_plan is not None:
       if len(branch_plan) == 10:
         (
@@ -658,8 +712,8 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         )
       q = _l2_normalize(q.astype(jnp.float32)) * (dk**-0.5)
       k = _l2_normalize(k.astype(jnp.float32))
-      dt = self.dt_bias[...].reshape(1, 1, heads, dk)
-      log_decay = -jnp.exp(self.A_log[...]).reshape(1, 1, heads, 1) * jax.nn.softplus(raw_g.astype(jnp.float32) + dt)
+      dt = dt_bias_eff.reshape(1, 1, heads, dk)
+      log_decay = -jnp.exp(a_log_eff).reshape(1, 1, heads, 1) * jax.nn.softplus(raw_g.astype(jnp.float32) + dt)
       if chunk_src_start is not None:
         q_k, k_k, v_k, ld_k, beta_k = _fast_gather_kda_inputs(
             q, k, v, log_decay, beta, chunk_src_start, chunk_valid_len, gather_idx, scatter_idx
@@ -681,14 +735,14 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       else:
         out = out_kda[jnp.arange(batch)[:, None], scatter_idx]
     elif self.config.use_tokamax_kda:
-      out = self._tokamax_kda(q, k, v, raw_g, beta, decoder_segment_ids)
+      out = self._tokamax_kda(q, k, v, raw_g, beta, decoder_segment_ids, a_log_eff=a_log_eff, dt_bias_eff=dt_bias_eff)
     else:
       # Unfused path: L2-norm and query scale explicit (the kernel does them internally).
       q = _l2_normalize(q.astype(jnp.float32)) * (dk**-0.5)
       k = _l2_normalize(k.astype(jnp.float32))
 
-      dt = self.dt_bias[...].reshape(1, 1, heads, dk)
-      log_decay = -jnp.exp(self.A_log[...]).reshape(1, 1, heads, 1) * jax.nn.softplus(raw_g.astype(jnp.float32) + dt)
+      dt = dt_bias_eff.reshape(1, 1, heads, dk)
+      log_decay = -jnp.exp(a_log_eff).reshape(1, 1, heads, 1) * jax.nn.softplus(raw_g.astype(jnp.float32) + dt)
 
       if decoder_segment_ids is None:
         resets = jnp.zeros((batch, seq_len), dtype=bool)
@@ -748,6 +802,8 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       cp_axis: str,
       cp_size: int,
       branch_plan=None,
+      a_log_eff=None,
+      dt_bias_eff=None,
   ) -> jnp.ndarray:
     """Ulysses Context Parallelism for KDA along ``cp_axis`` (1D head or 2D head x value).
 
@@ -806,8 +862,10 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       q_conv_h = q_conv.reshape(heads, dk, -1)
       k_conv_h = k_conv.reshape(heads, dk, -1)
       v_conv_h = v_conv.reshape(heads, dv, -1)
-      a_log_h = self.A_log[...]
-      dt_bias_h = self.dt_bias[...].reshape(heads, dk)
+      a_log_val = self.A_log[...] if a_log_eff is None else a_log_eff
+      dt_bias_val = self.dt_bias[...] if dt_bias_eff is None else dt_bias_eff
+      a_log_h = a_log_val
+      dt_bias_h = dt_bias_val.reshape(heads, dk)
     else:
       qkrg = jnp.concatenate(
           [
@@ -828,8 +886,10 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       q_conv_h = jnp.repeat(q_conv.reshape(heads, dk, -1), v_splits, axis=0)
       k_conv_h = jnp.repeat(k_conv.reshape(heads, dk, -1), v_splits, axis=0)
       v_conv_h = v_conv.reshape(cp_size, dv_loc, -1)
-      a_log_h = jnp.repeat(self.A_log[...], v_splits, axis=0)
-      dt_bias_h = jnp.repeat(self.dt_bias[...].reshape(heads, dk), v_splits, axis=0)
+      a_log_val = self.A_log[...] if a_log_eff is None else a_log_eff
+      dt_bias_val = self.dt_bias[...] if dt_bias_eff is None else dt_bias_eff
+      a_log_h = jnp.repeat(a_log_val, v_splits, axis=0)
+      dt_bias_h = jnp.repeat(dt_bias_val.reshape(heads, dk), v_splits, axis=0)
 
     in_specs = [
         PartitionSpec(batch_axes, cp_axis, None, None),  # packed_in
@@ -1062,7 +1122,21 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         and seq_len % chunk == 0
     )
 
-  def _flat_head_forward(self, q_in, k_in, v_in, f_in, g_in, b_in, q_conv, k_conv, v_conv, decoder_segment_ids):
+  def _flat_head_forward(
+      self,
+      q_in,
+      k_in,
+      v_in,
+      f_in,
+      g_in,
+      b_in,
+      q_conv,
+      k_conv,
+      v_conv,
+      decoder_segment_ids,
+      a_log_eff=None,
+      dt_bias_eff=None,
+  ):
     """KDA on head-flattened `[B, T, H * d]` activations end to end (`kda_flat_head_layout`).
 
     Same math as the token-major fused path, but q, k, v, the log-decay, the kernel
@@ -1088,8 +1162,10 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
 
     q = self._head_norm(q, mean=False, eps=1e-6, scale=dk**-0.5, out_dtype=f32)
     k = self._head_norm(k, mean=False, eps=1e-6, out_dtype=f32)
-    neg_a = jnp.repeat(-jnp.exp(self.A_log[...].astype(f32)), dk)  # [H * dk]
-    log_decay = neg_a * jax.nn.softplus(raw_g.astype(f32) + self.dt_bias[...].astype(f32))
+    a_log_val = self.A_log[...] if a_log_eff is None else a_log_eff
+    dt_bias_val = self.dt_bias[...] if dt_bias_eff is None else dt_bias_eff
+    neg_a = jnp.repeat(-jnp.exp(a_log_val.astype(f32)), dk)  # [H * dk]
+    log_decay = neg_a * jax.nn.softplus(raw_g.astype(f32) + dt_bias_val.astype(f32))
 
     resets = kda.segment_resets(decoder_segment_ids, batch, seq_len)
 
@@ -1304,7 +1380,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     bounds = np.cumsum([k.shape[-1] for k in kernels])[:-1]
     return jnp.split(out, bounds, axis=-1)
 
-  def _tokamax_kda(self, q, k, v, raw_g, beta, decoder_segment_ids) -> jnp.ndarray:
+  def _tokamax_kda(self, q, k, v, raw_g, beta, decoder_segment_ids, a_log_eff=None, dt_bias_eff=None) -> jnp.ndarray:
     """Fused KDA via tokamax (PR #1103, experimental). Raw q/k/v/gate in: the
 
     kernel does the q/k L2-norm, K**-0.5 scale, and decay activation. beta in
@@ -1383,7 +1459,9 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     args = [q, k, v, raw_g, beta]
     if has_segments:
       args.append(decoder_segment_ids.astype(jnp.int32))
-    args += [self.A_log[...], self.dt_bias[...]]
+    a_log_val = self.A_log[...] if a_log_eff is None else a_log_eff
+    dt_bias_val = self.dt_bias[...] if dt_bias_eff is None else dt_bias_eff
+    args += [a_log_val, dt_bias_val]
     return call_kernel(*args)
 
 
@@ -1958,6 +2036,7 @@ class OLMoE3Attention(nnx.Module):
       kv_cache=None,
       attention_metadata=None,
       olmo_v8_meta=None,
+      delta_ssmax_scale=None,
   ):
     ssmax_positions = olmo_v8_meta.get("ssmax_positions") if olmo_v8_meta is not None else None
     image_span_ids = olmo_v8_meta.get("image_span_ids") if olmo_v8_meta is not None else None
@@ -1974,6 +2053,7 @@ class OLMoE3Attention(nnx.Module):
         ssmax_positions=ssmax_positions,
         image_span_ids=image_span_ids,
         subsegment_ids=subsegment_ids,
+        delta_ssmax_scale=delta_ssmax_scale,
     )
 
 
@@ -2676,6 +2756,7 @@ class OLMoE3DecoderLayer(nnx.Module):
       kv_cache: None | dict[str, Any] = None,
       attention_metadata: None | dict[str, Any] = None,
       olmo_v8_meta: None | dict[str, Any] = None,
+      loop_overrides: None | dict[str, Any] = None,
   ):
     del previous_chunk, slot
     if isinstance(inputs, tuple):
@@ -2684,10 +2765,12 @@ class OLMoE3DecoderLayer(nnx.Module):
     inputs = nn.with_logical_constraint(inputs, self.activation_axis_names)
     inputs = checkpoint_name(inputs, "decoder_layer_input")
 
-    normed = self.attn_in_norm(inputs)
+    delta_norm = loop_overrides.get("delta_norm") if loop_overrides is not None else None
+    normed = self.attn_in_norm(inputs, scale_delta=delta_norm[0] if delta_norm is not None else None)
     # OLMo-core trains with whole-instance mixers; the segment ids then only shape the EMo pools.
     mixer_segment_ids = None if self.config.olmoe3_segments_for_emo_only else decoder_segment_ids
     if self.is_full_attention_layer:
+      delta_ssmax = loop_overrides.get("delta_ssmax_scale") if loop_overrides is not None else None
       mixer_out, kv_cache = self.mixer(
           normed,
           mixer_segment_ids,
@@ -2697,21 +2780,33 @@ class OLMoE3DecoderLayer(nnx.Module):
           kv_cache=kv_cache,
           attention_metadata=attention_metadata,
           olmo_v8_meta=olmo_v8_meta,
+          delta_ssmax_scale=delta_ssmax,
       )
     else:
-      mixer_out = self.mixer(normed, mixer_segment_ids, olmo_v8_meta=olmo_v8_meta)
+      delta_a = loop_overrides.get("delta_A_log") if loop_overrides is not None else None
+      delta_dt = loop_overrides.get("delta_dt_bias") if loop_overrides is not None else None
+      mixer_out = self.mixer(
+          normed,
+          mixer_segment_ids,
+          olmo_v8_meta=olmo_v8_meta,
+          delta_A_log=delta_a,
+          delta_dt_bias=delta_dt,
+      )
 
-    attn_branch = self.attn_out_norm(mixer_out)
+    attn_branch = self.attn_out_norm(mixer_out, scale_delta=delta_norm[1] if delta_norm is not None else None)
     hidden = inputs + (attn_branch if self.residual_multiplier == 1.0 else self.residual_multiplier * attn_branch)
     hidden = nn.with_logical_constraint(hidden, self.activation_axis_names)
 
-    ffn_in = self.ffn_in_norm(hidden)
+    ffn_in = self.ffn_in_norm(hidden, scale_delta=delta_norm[2] if delta_norm is not None else None)
     precomputed_gate = None
     if self.moe_block is not None:
       # Compute the router logits once and share them between routing and the router z-loss below, instead of
       # relying on XLA to fold a second `gate(ffn_in)` call.
       gate_dtype = jnp.float32 if self.config.float32_gate_logits else self.config.dtype
-      router_logits, pre_bias_logits = self.moe_block.gate(ffn_in.astype(gate_dtype))
+      router_override = loop_overrides.get("router_kernel") if loop_overrides is not None else None
+      router_logits, pre_bias_logits = self.moe_block.gate(
+          ffn_in.astype(gate_dtype), kernel_override=router_override
+      )
       router_logits = checkpoint_name(router_logits, "moe_router_logits")
       precomputed_gate = (router_logits, pre_bias_logits)
     if self._can_fuse_ffn_in():
@@ -2756,6 +2851,45 @@ class OLMoE3DecoderLayer(nnx.Module):
       finally:
         moe.EMO_POOL_PROBE.reset(emo_probe_token)
         moe.EMO_LAYER_INDEX.reset(layer_idx_token)
+      if loop_overrides is not None:
+        # Cheap stop-gradient router diagnostics for LOOM collapse detection: normalized entropy +
+        # zero-collective per-shard strided top-k sample across the full sequence (respecting router_token_mask).
+        rl_sg = jax.lax.stop_gradient(router_logits.astype(jnp.float32))
+        log_p = jax.nn.log_softmax(rl_sg, axis=-1)
+        ent = -jnp.sum(jnp.exp(log_p) * log_p, axis=-1) / jnp.log(float(self.config.num_experts))
+        if router_token_mask is not None:
+          rtm_bool = jax.lax.stop_gradient(router_token_mask != 0)
+          rtm_sg = rtm_bool.astype(jnp.float32)
+          ent_mean = jnp.sum(ent * rtm_sg) / jnp.maximum(jnp.sum(rtm_sg), 1.0)
+        else:
+          rtm_bool = jnp.ones(rl_sg.shape[:2], dtype=jnp.bool_)
+          ent_mean = jnp.mean(ent)
+        self.sow(nnx.Intermediate, "loop_router_entropy", ent_mean)
+
+        b_spec = active_dim_spec(self.mesh, self.activation_axis_names[0], self.config.logical_axis_rules, int(rl_sg.shape[0]))
+        s_spec = active_dim_spec(self.mesh, self.activation_axis_names[1], self.config.logical_axis_rules, int(rl_sg.shape[1]))
+        k_top = int(self.config.num_experts_per_tok)
+        rl_spec = PartitionSpec(b_spec, s_spec, None)
+        mask_spec = PartitionSpec(b_spec, s_spec)
+
+        def _local_topk_sample(rl_l, m_l):
+          s_loc = int(rl_l.shape[1])
+          n_loc = min(s_loc, 8)
+          stride = max(1, s_loc // n_loc)
+          rl_sub = rl_l[:, ::stride, :][:, :n_loc, :]
+          m_sub = m_l[:, ::stride][:, :n_loc]
+          _, topk_l = jax.lax.top_k(rl_sub, k_top)
+          return topk_l.astype(jnp.uint16), m_sub
+
+        topk_sample, topk_mask = jax.shard_map(
+            _local_topk_sample,
+            mesh=self.mesh,
+            in_specs=(rl_spec, mask_spec),
+            out_specs=(rl_spec, mask_spec),
+            check_vma=False,
+        )(rl_sg, rtm_bool)
+        self.sow(nnx.Intermediate, "loop_router_topk_sample", topk_sample)
+        self.sow(nnx.Intermediate, "loop_router_topk_mask", topk_mask)
       has_lb = self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None
       if has_lb or (self.config.use_multimodal and self.config.model_call_mode != "inference"):
         # Reference auxiliary loss adds a router z-loss: 1e-5 * mean(logsumexp(router logits)^2),
@@ -2793,10 +2927,12 @@ class OLMoE3DecoderLayer(nnx.Module):
                 ]),
             )
           total_aux = _ROUTER_Z_LOSS_WEIGHT * z_loss
+        if loop_overrides is not None and loop_overrides.get("aux_loss_scale") is not None:
+          total_aux = total_aux * jnp.asarray(loop_overrides["aux_loss_scale"], dtype=jnp.float32)
         self.sow(nnx.Intermediate, "moe_lb_loss", total_aux)
       ffn_out = ffn_out + self.latent_up(routed)
 
-    ffn_branch = self.ffn_out_norm(ffn_out)
+    ffn_branch = self.ffn_out_norm(ffn_out, scale_delta=delta_norm[3] if delta_norm is not None else None)
     layer_output = hidden + (ffn_branch if self.residual_multiplier == 1.0 else self.residual_multiplier * ffn_branch)
     layer_output = nn.with_logical_constraint(layer_output, self.activation_axis_names)
 
@@ -2930,6 +3066,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       previous_chunk=None,
       slot: None | int = None,
       olmo_v8_meta: None | dict[str, Any] = None,
+      loop_overrides: None | dict[str, Any] = None,
   ):
     @jax.custom_vjp
     def _olmoe3_scan_bwd_layer_fence(state_in, x_in):
@@ -2951,27 +3088,187 @@ class OLMoE3ScannableBlock(nnx.Module):
     use_bwd_fence = self.remat_layers and os.environ.get("OLMOE3_BWD_LAYER_FENCE", "1") == "1"
 
     x = carry
+    moe_idx = 0
+    kda_idx = 0
+    fa_idx = 0
     for i in range(self.config.inhomogeneous_layer_cycle_interval):
       layer = getattr(self, f"layer_{i}")
+      layer_ov = None
+      if loop_overrides is not None:
+        layer_ov = {
+            "delta_norm": loop_overrides["delta_norm"][i],
+            "aux_loss_scale": loop_overrides["aux_loss_scale"],
+        }
+        if layer.is_full_attention_layer:
+          layer_ov["delta_ssmax_scale"] = loop_overrides["delta_ssmax_scale"][fa_idx]
+          fa_idx += 1
+        else:
+          layer_ov["delta_A_log"] = loop_overrides["delta_A_log"][kda_idx]
+          layer_ov["delta_dt_bias"] = loop_overrides["delta_dt_bias"][kda_idx]
+          kda_idx += 1
+        if layer.moe_block is not None:
+          layer_ov["router_kernel"] = loop_overrides["router_kernels"][moe_idx]
+          moe_idx += 1
       args = (decoder_segment_ids, decoder_positions, deterministic, model_mode, previous_chunk, slot)
       if not self.remat_layers:
-        x, _ = layer(x, *args, olmo_v8_meta=olmo_v8_meta)
+        x, _ = layer(x, *args, olmo_v8_meta=olmo_v8_meta, loop_overrides=layer_ov)
         continue
       graphdef, state = nnx.split(layer)
 
-      def run_layer(state_in, x_in, graphdef=graphdef, args=args):
+      def run_layer(state_in, x_in, ov_in, graphdef=graphdef, args=args):
         if use_bwd_fence:
-          state_in, x_in = _olmoe3_scan_bwd_layer_fence(state_in, x_in)
+          (state_in, ov_in), x_in = _olmoe3_scan_bwd_layer_fence((state_in, ov_in), x_in)
         merged = nnx.merge(graphdef, state_in)
-        out, _ = merged(x_in, *args, olmo_v8_meta=olmo_v8_meta)
+        out, _ = merged(x_in, *args, olmo_v8_meta=olmo_v8_meta, loop_overrides=ov_in)
         return out, nnx.state(merged)
 
       # The layers are unrolled here, so CSE must be blocked or XLA merges the
       # recompute back into the forward and saves everything.
       # pylint: disable-next=too-many-function-args
-      x, new_state = jax.checkpoint(run_layer, policy=self.remat_policy_fn, prevent_cse=True)(state, x)
+      x, new_state = jax.checkpoint(run_layer, policy=self.remat_policy_fn, prevent_cse=True)(state, x, layer_ov)
       nnx.update(layer, new_state)
     return x, None
+
+
+def resolve_olmoe3_loop_exit_weights(config: Config) -> tuple[float, ...]:
+  """Returns normalized Ouro early-exit weights of length `olmoe3_loop_repeats` summing to 1.0."""
+  repeats = int(getattr(config, "olmoe3_loop_repeats", 1))
+  if repeats <= 1:
+    return (1.0,)
+  raw = list(getattr(config, "olmoe3_loop_exit_weights", None) or [])
+  if not raw:
+    if repeats == 3:
+      raw = [0.10, 0.15, 0.75]
+    else:
+      raw = [0.0] * (repeats - 1) + [1.0]
+  if len(raw) != repeats:
+    raise ValueError(f"olmoe3_loop_exit_weights length ({len(raw)}) must match olmoe3_loop_repeats ({repeats}).")
+  if any(w < 0.0 for w in raw) or sum(raw) <= 0.0:
+    raise ValueError(f"olmoe3_loop_exit_weights must be non-negative with positive sum, got {raw}.")
+  total = float(sum(raw))
+  return tuple(float(w) / total for w in raw)
+
+
+class OLMoE3LoopRouters(nnx.Module):
+  """Dedicated submodule nested under key 'gate' so `_cast_params_for_compute` preserves FP32."""
+
+  def __init__(
+      self,
+      *,
+      extra_r: int,
+      num_scanned_cycles: int,
+      interval: int,
+      l0_moe_layers: int,
+      emb_dim: int,
+      num_experts: int,
+      include_layers_0: bool,
+      rngs: nnx.Rngs,
+  ):
+    del rngs
+    # Replicated (matches olmoe3_replicate_router=true); ZeRO-1 safely shards dim 0 (DP=2) or emb dim (DP=12).
+    if num_scanned_cycles > 0:
+      self.scanned_blocks_kernel = nnx.Param(
+          jnp.zeros((extra_r, num_scanned_cycles, interval, emb_dim, num_experts), dtype=jnp.float32),
+          out_sharding=(None, None, None, None, None),
+      )
+    if include_layers_0 and l0_moe_layers > 0:
+      self.layers_0_kernel = nnx.Param(
+          jnp.zeros((extra_r, l0_moe_layers, emb_dim, num_experts), dtype=jnp.float32),
+          out_sharding=(None, None, None, None),
+      )
+
+
+class OLMoE3LoopAdapters(nnx.Module):
+  """Compact per-loop adapters for Ouro/LoopLM full-model R-pass looping (120L or 104L).
+
+  All leaves live under `decoder/loop_adapters/*` so base checkpoints restore with zero surgery on
+  `decoder/layers_0` and `decoder/scanned_blocks`. Routers are nested under `self.gate` so MaxText's
+  FP32 router guard (`key == 'gate'`) keeps all 30.67M router params strictly FP32.
+  """
+
+  def __init__(self, config: Config, *, num_scanned_cycles: int, rngs: nnx.Rngs):
+    repeats = int(config.olmoe3_loop_repeats)
+    if repeats < 2:
+      raise ValueError(f"OLMoE3LoopAdapters requires olmoe3_loop_repeats >= 2, got {repeats}.")
+    extra_r = repeats - 1
+    interval = int(config.inhomogeneous_layer_cycle_interval)
+    first_dense = int(config.first_num_dense_layers)
+    include_l0 = bool(config.olmoe3_loop_include_layers_0)
+    d = int(config.emb_dim)
+    num_experts = int(config.num_experts)
+    kda_per_cyc = interval - 1
+    gdn_heads = int(config.gdn_num_value_heads)
+    gdn_key_width = gdn_heads * int(config.gdn_key_head_dim)
+    num_q_heads = int(config.num_query_heads)
+
+    self.include_layers_0 = include_l0
+    self.repeats = repeats
+    self.num_scanned_cycles = num_scanned_cycles
+
+    # 1. Per-loop FP32 MoE routers (copied from restored r=0 routers on initial retrofit load).
+    self.gate = OLMoE3LoopRouters(
+        extra_r=extra_r,
+        num_scanned_cycles=num_scanned_cycles,
+        interval=interval,
+        l0_moe_layers=interval - first_dense,
+        emb_dim=d,
+        num_experts=num_experts,
+        include_layers_0=include_l0,
+        rngs=rngs,
+    )
+
+    # 2. FM2 Norm-Recentered 50/50 Entry Anchor + Ouro-Interpolated Cycle Vector Gate (all FP32, wd=0).
+    # gamma=0 guarantees bit-exact Step-0 identity; beta_anchor=1.0 gives 50/50 h_entry anchor from Step 0;
+    # orthogonal random e_loop (coordinate RMS=0.02) breaks r=1 <-> r=2 symmetry at Step 0 with zero Step-0 drift.
+    self.gamma = nnx.Param(jnp.zeros((extra_r, d), dtype=jnp.float32), out_sharding=(None, None))
+    self.beta_anchor = nnx.Param(jnp.ones((extra_r, d), dtype=jnp.float32), out_sharding=(None, None))
+    raw_e = jax.random.normal(rngs.params(), (d, extra_r), dtype=jnp.float32)
+    if extra_r <= d:
+      q_e, _ = jnp.linalg.qr(raw_e, mode="reduced")  # [d, extra_r], orthonormal columns
+      e_init = (q_e.T * (0.02 * jnp.sqrt(float(d)))).astype(jnp.float32)  # [extra_r, d], RMS=0.02, e_1 . e_2 == 0
+    else:
+      row_e = raw_e.T
+      row_rms = jnp.sqrt(jnp.mean(jnp.square(row_e), axis=-1, keepdims=True) + 1e-12)
+      e_init = (row_e / row_rms * 0.02).astype(jnp.float32)
+    self.e_loop = nnx.Param(e_init, out_sharding=(None, None))
+    self.norm_h_scale = nnx.Param(jnp.ones((d,), dtype=jnp.float32), out_sharding=(None,))
+    self.norm_in_scale = nnx.Param(jnp.ones((extra_r, d), dtype=jnp.float32), out_sharding=(None, None))
+
+    # 3. Per-loop Peri-Norm multiplicative deltas & KDA/ssmax retrieval guards (zero-init, FP32, wd=0).
+    if num_scanned_cycles > 0:
+      self.delta_norm_sb = nnx.Param(
+          jnp.zeros((extra_r, num_scanned_cycles, interval, 4, d), dtype=jnp.float32),
+          out_sharding=(None, None, None, None, None),
+      )
+      self.delta_A_log_sb = nnx.Param(
+          jnp.zeros((extra_r, num_scanned_cycles, kda_per_cyc, gdn_heads), dtype=jnp.float32),
+          out_sharding=(None, None, None, None),
+      )
+      self.delta_dt_bias_sb = nnx.Param(
+          jnp.zeros((extra_r, num_scanned_cycles, kda_per_cyc, gdn_key_width), dtype=jnp.float32),
+          out_sharding=(None, None, None, None),
+      )
+      self.delta_ssmax_sb = nnx.Param(
+          jnp.zeros((extra_r, num_scanned_cycles, 1, num_q_heads), dtype=jnp.float32),
+          out_sharding=(None, None, None, None),
+      )
+    if include_l0:
+      self.delta_norm_l0 = nnx.Param(
+          jnp.zeros((extra_r, interval, 4, d), dtype=jnp.float32),
+          out_sharding=(None, None, None, None),
+      )
+      self.delta_A_log_l0 = nnx.Param(
+          jnp.zeros((extra_r, kda_per_cyc, gdn_heads), dtype=jnp.float32),
+          out_sharding=(None, None, None),
+      )
+      self.delta_dt_bias_l0 = nnx.Param(
+          jnp.zeros((extra_r, kda_per_cyc, gdn_key_width), dtype=jnp.float32),
+          out_sharding=(None, None, None),
+      )
+      self.delta_ssmax_l0 = nnx.Param(
+          jnp.zeros((extra_r, 1, num_q_heads), dtype=jnp.float32),
+          out_sharding=(None, None, None),
+      )
 
 
 OLMoE3DecoderLayerToLinen = nnx_wrappers.to_linen_class(

@@ -382,3 +382,61 @@ def fused_lm_head_ce_nnx_loss(model, hidden_states, data, config, is_train):
       cfg=_fused_ce_config_from(config),
   )
   return jnp.sum(loss), jnp.sum(z_loss)
+
+
+def fused_lm_head_ce_multi_exit_nnx_loss(model, exit_hidden_states, data, config, is_train):
+  """Batched multi-exit `fused_lm_head_ce_nnx_loss` over `[R, B, S, D]` pre-norm exit states.
+
+  Applies `decoder_norm` + `dropout` to each exit and evaluates all `R` exits in a single
+  `sharded_fused_linear_cross_entropy_multi_exit` call (1x `all_gather`, 1x f32 `dw` buffer,
+  1x `reduce-scatter`).
+
+  Returns:
+    `(per_r_xent_sums, per_r_z_sums)` each shaped `[R]` f32.
+  """
+  if config.logits_via_embedding:
+    raise ValueError("fused_lm_head_ce requires an untied LM head (logits_via_embedding=False).")
+  if config.final_logits_soft_cap:
+    raise ValueError("fused_lm_head_ce does not support final_logits_soft_cap.")
+  if config.logits_dot_in_fp32 or config.quantize_logits_proj:
+    raise ValueError("fused_lm_head_ce requires a bf16 LM-head dot (logits_dot_in_fp32/quantize_logits_proj off).")
+
+  decoder = model.decoder
+  mesh = model.mesh
+  deterministic = not config.enable_dropout if is_train else True
+  r_count = int(exit_hidden_states.shape[0])
+  ys = jnp.stack(
+      [
+          decoder.dropout(decoder.decoder_norm(exit_hidden_states[r]), deterministic=deterministic).astype(config.dtype)
+          for r in range(r_count)
+      ],
+      axis=0,
+  )
+  kernel = decoder.logits_dense.kernel[...]
+
+  token_sharding = create_sharding(mesh, ("activation_embed_and_logits_batch", "activation_length"))
+  token_spec = token_sharding.spec
+  w_spec = create_sharding(mesh, ("embed_vocab", "vocab")).spec
+  labels = data["targets"]
+  weights = (data["targets_segmentation"] != 0).astype(jnp.float32)
+  if "loss_weights" in data and data["loss_weights"] is not None:
+    loss_w = maybe_shard_with_name(
+        data["loss_weights"].astype(jnp.float32),
+        token_sharding,
+        shard_mode=config.shard_mode,
+        debug_sharding=config.debug_sharding,
+    )
+    weights = loss_w * weights
+
+  loss, z_loss = fused_ce.sharded_fused_linear_cross_entropy_multi_exit(
+      ys,
+      kernel,
+      labels,
+      weights,
+      mesh=mesh,
+      token_spec=token_spec,
+      w_spec=w_spec,
+      z_loss=config.z_loss_multiplier,
+      cfg=_fused_ce_config_from(config),
+  )
+  return jnp.sum(loss, axis=(1, 2)), jnp.sum(z_loss, axis=(1, 2))

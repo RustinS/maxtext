@@ -96,7 +96,12 @@ class RMSNorm(nnx.Module):
     else:
       self.scale = None
 
-  def __call__(self, x: jnp.ndarray, out_sharding: NamedSharding | None = None) -> jnp.ndarray:
+  def __call__(
+      self,
+      x: jnp.ndarray,
+      out_sharding: NamedSharding | None = None,
+      scale_delta: jnp.ndarray | None = None,
+  ) -> jnp.ndarray:
     """Applies layer normalization on the input."""
     x = jnp.asarray(x, jnp.float32)
     mean2 = jnp.mean(lax.square(x), axis=-1, keepdims=True)
@@ -122,6 +127,8 @@ class RMSNorm(nnx.Module):
 
     scale_fp32 = jnp.asarray(scale, jnp.float32)
     effective_scale = scale_fp32 + self.scale_offset
+    if scale_delta is not None:
+      effective_scale = effective_scale * (1.0 + jnp.asarray(scale_delta, jnp.float32))
     # A 2-D gain is one scale per head, [heads, head_dim], as OLMoE3's per-head QK
     # norm uses. Normalization is still over the last axis either way.
     spec = "...k,k->...k" if effective_scale.ndim == 1 else "...hk,hk->...hk"

@@ -2180,6 +2180,60 @@ class Qwen3Next(BaseModel):
           " unrolled first cycle is not rematerialized at all and the scanned cycles remat as a block."
       ),
   )
+  olmoe3_loop_repeats: int = Field(
+      1,
+      ge=1,
+      description=(
+          "Number of Ouro/LoopLM-style full-model loop passes (R) for OLMoE3. R=1 is the legacy"
+          " non-looped baseline; R=3 runs 3 passes (120L with olmoe3_loop_include_layers_0=True,"
+          " or 104L with olmoe3_loop_include_layers_0=False)."
+      ),
+  )
+  olmoe3_loop_include_layers_0: bool = Field(
+      True,
+      description=(
+          "When olmoe3_loop_repeats > 1, whether to include layers_0 (cycle 0: dense L0 + L1..L7)"
+          " inside the R-pass loop (True -> 120L full model; False -> 104L keeping C0 as prelude)."
+      ),
+  )
+  olmoe3_loop_exit_weights: list[float] = Field(
+      default_factory=list,
+      description=(
+          "Ouro early-exit CE/z-loss weights across the R loop passes (e.g. [0.10, 0.15, 0.75] for"
+          " R=3). Empty defaults to [0.10, 0.15, 0.75] when R=3 or final-pass-only otherwise."
+      ),
+  )
+  olmo_loop_adapter_lr_scale: float = Field(
+      1.0,
+      gt=0.0,
+      description=(
+          "Learning rate multiplier for scalar/vector loop_adapters (gamma, beta_anchor, e_loop,"
+          " entry norms, Peri-Norm deltas, KDA/ssmax deltas) when olmoe3_loop_repeats > 1."
+      ),
+  )
+  olmo_loop_adapter_warmup_steps: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Short linear warmup steps for scalar/vector loop_adapters (e.g. 100) to clear BF16 ULP"
+          " early without changing the main backbone warmup. 0 uses the backbone warmup."
+      ),
+  )
+  olmo_loop_router_lr_scale: float = Field(
+      1.0,
+      gt=0.0,
+      description=(
+          "Learning rate multiplier for per-loop MoE router kernels (decoder/loop_adapters/gate/*)"
+          " when olmoe3_loop_repeats > 1."
+      ),
+  )
+  allow_missing_loop_params: bool = Field(
+      False,
+      description=(
+          "Allow missing decoder/loop_adapters/* keys strictly during load_parameters_path initial"
+          " retrofit restore (never during full-state checkpoint resume)."
+      ),
+  )
   olmo_init_method: Literal["normal", "nanochat"] = Field(
       "normal",
       description=(
@@ -5213,6 +5267,59 @@ class MaxTextConfig(
           " use_ring_of_experts=True and use_ragged_sort=True."
       )
 
+  def validate_olmoe3_looping(self):
+    """Validates OLMoE3 full-model R-pass looping settings."""
+    if self.olmoe3_loop_repeats <= 1:
+      return
+    if self.decoder_block != DecoderBlockType.OLMOE3:
+      raise ValueError(
+          f"olmoe3_loop_repeats={self.olmoe3_loop_repeats} requires decoder_block='olmoe3', "
+          f"got {self.decoder_block!r}."
+      )
+    if not self.scan_layers:
+      raise ValueError("olmoe3_loop_repeats > 1 requires scan_layers=True.")
+    if self.using_pipeline_parallelism:
+      raise ValueError("olmoe3_loop_repeats > 1 does not support pipeline parallelism.")
+    if self.first_num_dense_layers <= 0:
+      raise ValueError(
+          f"olmoe3_loop_repeats > 1 requires first_num_dense_layers > 0, got {self.first_num_dense_layers}."
+      )
+    interval = max(1, int(self.inhomogeneous_layer_cycle_interval))
+    if self.num_decoder_layers % interval != 0:
+      raise ValueError(
+          f"olmoe3_loop_repeats > 1 requires num_decoder_layers ({self.num_decoder_layers}) "
+          f"to be a multiple of inhomogeneous_layer_cycle_interval ({interval})."
+      )
+    num_scanned_cycles = self.num_decoder_layers // interval - 1
+    if num_scanned_cycles <= 0 and not self.olmoe3_loop_include_layers_0:
+      raise ValueError(
+          "olmoe3_loop_repeats > 1 with olmoe3_loop_include_layers_0=False requires at least one scanned cycle."
+      )
+    if self.olmoe3_loop_exit_weights:
+      if len(self.olmoe3_loop_exit_weights) != self.olmoe3_loop_repeats:
+        raise ValueError(
+            f"olmoe3_loop_exit_weights length ({len(self.olmoe3_loop_exit_weights)}) must match "
+            f"olmoe3_loop_repeats ({self.olmoe3_loop_repeats})."
+        )
+      if any(w < 0.0 for w in self.olmoe3_loop_exit_weights) or sum(self.olmoe3_loop_exit_weights) <= 0.0:
+        raise ValueError(
+            f"olmoe3_loop_exit_weights must be non-negative with positive sum, got {self.olmoe3_loop_exit_weights}."
+        )
+    if self.olmo_loop_adapter_warmup_steps > 0 and self.opt_type != "adamw":
+      raise ValueError(
+          f"olmo_loop_adapter_warmup_steps={self.olmo_loop_adapter_warmup_steps} requires opt_type='adamw', "
+          f"got {self.opt_type!r}."
+      )
+    if (self.completedp_base_model_name or self.mup_base_model_name) and (
+        self.olmo_loop_adapter_warmup_steps > 0
+        or self.olmo_loop_adapter_lr_scale != 1.0
+        or self.olmo_loop_router_lr_scale != 1.0
+    ):
+      raise ValueError(
+          "olmo_loop_adapter_warmup_steps and olmo_loop_{adapter,router}_lr_scale are not supported "
+          "with completedp_base_model_name or mup_base_model_name."
+      )
+
   def validate_moe_tc_ragged_sort(self):
     """Validates that moe_tc_ragged_sort is used with the truncated-buffer ring-of-experts ragged sort."""
     if self.moe_tc_ragged_3d_dispatch and not (self.moe_tc_ragged_sort and self.moe_tc_ragged_3d_gmm):
@@ -6538,6 +6645,7 @@ class MaxTextConfig(
     self.validate_moe_topk_before_ep_all_gather()
     self.validate_moe_quantize_combine_bwd_method()
     self.validate_mllog()
+    self.validate_olmoe3_looping()
     self.validate_splash_diag_skip()
     self.validate_retry_dropless_first_steps_and_first_phase_buffer()
     if self.warmup_skip_train_dropless and not self.warmup_programs_in_init:

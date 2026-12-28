@@ -333,6 +333,20 @@ def gradient_accumulation_loss_and_grad(
   if "moe_max_load_ratio" in scanned_aux:
     aux["moe_max_load_ratio"] = jnp.max(scanned_aux["moe_max_load_ratio"], axis=0)
     aux["moe_max_load_ratio_mean"] = jnp.mean(scanned_aux["moe_max_load_ratio_mean"], axis=0)
+  if scanned_aux.get("loop_diagnostics") is not None:
+    _max_diag_keys = frozenset(("max_load_ratio_r", "load_imbalance_r"))
+    aux["loop_diagnostics"] = {
+        k: (jnp.max(v, axis=0) if k in _max_diag_keys else jnp.mean(v, axis=0))
+        for k, v in scanned_aux["loop_diagnostics"].items()
+    }
+  if scanned_aux.get("router_metrics_loop_totals") is not None:
+    rt = scanned_aux["router_metrics_loop_totals"]  # [GA, 4]: [lb, router_z, max_imbalance, global_imbalance]
+    aux["router_metrics_loop_totals"] = jnp.stack([
+        jnp.mean(rt[:, 0], axis=0),
+        jnp.mean(rt[:, 1], axis=0),
+        jnp.max(rt[:, 2], axis=0),
+        jnp.mean(rt[:, 3], axis=0),
+    ])
 
   if is_nnx:
     nnx.update(model, grad_and_loss["rest_state"])

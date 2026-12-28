@@ -1128,6 +1128,7 @@ class Attention(nnx.Module):
       ssmax_positions: Array | None = None,
       image_span_ids: Array | None = None,
       subsegment_ids: Array | None = None,
+      delta_ssmax_scale: Array | None = None,
   ):
     """Applies Attention on the input data.
 
@@ -1264,7 +1265,10 @@ class Attention(nnx.Module):
           doc_start = jax.lax.cummax(jnp.where(is_doc_start, tok_idx, 0), axis=1)
           span_positions = jax.lax.stop_gradient(jnp.where(decoder_segment_ids != 0, tok_idx - doc_start, 0))
       span = jnp.log(jnp.maximum(span_positions.astype(jnp.float32) + 1.0, 1.0))[:, :, jnp.newaxis, jnp.newaxis]
-      gain = jnp.asarray(self.ssmax_scale.get_value(), jnp.float32)[jnp.newaxis, jnp.newaxis, :, jnp.newaxis]
+      ssmax_val = jnp.asarray(self.ssmax_scale.get_value(), jnp.float32)
+      if delta_ssmax_scale is not None:
+        ssmax_val = ssmax_val + jnp.asarray(delta_ssmax_scale, jnp.float32)
+      gain = ssmax_val[jnp.newaxis, jnp.newaxis, :, jnp.newaxis]
       query = (query.astype(jnp.float32) * span * gain).astype(self.dtype)
 
     if model_mode == MODEL_MODE_PREFILL:

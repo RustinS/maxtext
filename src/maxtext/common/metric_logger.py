@@ -558,6 +558,9 @@ class MetricLogger:
       self.cumulative_eval_metrics["scalar"]["eval/moe_dropless_fallback_layers"] += float(
           scalar["evaluation/moe_dropless_fallback_layers"]
       )
+    for key, val in scalar.items():
+      if key.startswith("evaluation/loop_exit_xent_sum_r") or key.startswith("evaluation/loop_exit_z_sum_r"):
+        self.cumulative_eval_metrics["scalar"]["eval/" + key[len("evaluation/") :]] += float(val)
 
   def _peak_device_tflops(self):
     """Peak bf16 TFLOP/s per device for perf/mfu: peak_device_tflops, else from the device kind, else None."""
@@ -621,6 +624,20 @@ class MetricLogger:
     cumulative["eval/avg_mtp_loss"] = cumulative["eval/mtp_loss"] / eval_step_count
     cumulative["eval/avg_mtp_acceptance_rate_percent"] = cumulative["eval/mtp_acceptance_rate_percent"] / eval_step_count
     cumulative["eval/avg_z_loss"] = cumulative["eval/z_loss"] / eval_step_count
+    loop_r_indices = sorted(
+        int(k[len("eval/loop_exit_xent_sum_r") :])
+        for k in cumulative
+        if k.startswith("eval/loop_exit_xent_sum_r")
+    )
+    if loop_r_indices:
+      denom = cumulative["eval/total_weights"] + EPS
+      for r_idx in loop_r_indices:
+        x_sum = cumulative.pop(f"eval/loop_exit_xent_sum_r{r_idx}")
+        z_sum = cumulative.pop(f"eval/loop_exit_z_sum_r{r_idx}", 0.0)
+        cumulative[f"eval/loop/ce_r{r_idx}"] = (x_sum - z_sum) / denom
+      cumulative["eval/loop/ce_gain_r0_to_last"] = (
+          cumulative[f"eval/loop/ce_r{loop_r_indices[0]}"] - cumulative[f"eval/loop/ce_r{loop_r_indices[-1]}"]
+      )
 
     self.write_metrics(self.cumulative_eval_metrics, train_step, metric_type="eval")
     self._pending_eval_step_count = 0

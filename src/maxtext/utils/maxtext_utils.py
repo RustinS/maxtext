@@ -1312,6 +1312,23 @@ def calculate_olmoe3_tflops_training_per_device(config, embedding_flops):
   num_kda = config.num_decoder_layers - num_full_attn
   num_dense = min(config.first_num_dense_layers, config.num_decoder_layers)
   num_moe = config.num_decoder_layers - num_dense
+  loop_repeats = max(1, int(getattr(config, "olmoe3_loop_repeats", 1)))
+  if loop_repeats > 1:
+    if bool(getattr(config, "olmoe3_loop_include_layers_0", True)):
+      num_full_attn *= loop_repeats
+      num_kda *= loop_repeats
+      num_dense *= loop_repeats
+      num_moe *= loop_repeats
+    else:
+      # Cycle 0 (1 FA, interval-1 KDA, num_dense dense, interval-num_dense MoE) runs once;
+      # remaining cycles repeat `loop_repeats` times.
+      c0_fa = 1 if config.num_decoder_layers >= interval else 0
+      c0_kda = min(interval, config.num_decoder_layers) - c0_fa
+      c0_moe = min(interval, config.num_decoder_layers) - num_dense
+      num_full_attn = c0_fa + (num_full_attn - c0_fa) * loop_repeats
+      num_kda = c0_kda + (num_kda - c0_kda) * loop_repeats
+      num_moe = c0_moe + (num_moe - c0_moe) * loop_repeats
+    embedding_flops = embedding_flops * loop_repeats
 
   # --- full attention: q projection is doubled (fused sigmoid gate) ---
   qkv_flops = 2 * batch_seq * emb * (2 * config.num_query_heads + 2 * config.num_kv_heads) * config.head_dim
@@ -1893,6 +1910,96 @@ def setup_training_state(data_iterator, config, mesh, checkpoint_manager, init_s
   )
 
 
+def _init_olmoe3_loop_routers_from_r0(sharded_aligned: dict, raw_model_params: dict, config) -> None:
+  """Copies restored r=0 MoE router kernels into missing decoder/loop_adapters/gate/* leaves.
+
+  Runs strictly on initial load_parameters_path retrofit restore (never on checkpoint-manager resume)
+  and preserves already-restored loop routers if loading a previously looped checkpoint.
+  """
+  decoder = sharded_aligned.get("decoder")
+  if not isinstance(decoder, dict):
+    return
+  adapters = decoder.get("loop_adapters")
+  if not isinstance(adapters, dict) or not isinstance(adapters.get("gate"), dict):
+    return
+  gate_dict = adapters["gate"]
+  raw_decoder = raw_model_params.get("decoder", {}) if isinstance(raw_model_params, dict) else {}
+  raw_gate = (
+      raw_decoder.get("loop_adapters", {}).get("gate", {})
+      if isinstance(raw_decoder, dict) and isinstance(raw_decoder.get("loop_adapters"), dict)
+      else {}
+  )
+
+  extra_r = int(getattr(config, "olmoe3_loop_repeats", 1)) - 1
+  if extra_r <= 0:
+    return
+  interval = int(config.inhomogeneous_layer_cycle_interval)
+  first_dense = int(config.first_num_dense_layers)
+
+  def _is_missing_in_raw(key: str) -> bool:
+    val = raw_gate.get(key) if isinstance(raw_gate, dict) else None
+    return val is None or isinstance(val, jax.ShapeDtypeStruct)
+
+  def _copy_with_sharding(fn, args, target_arr):
+    out_sharding = target_arr.sharding if hasattr(target_arr, "sharding") and target_arr.sharding is not None else None
+    if out_sharding is not None:
+      return jax.jit(fn, out_shardings=out_sharding)(*args)
+    return jax.jit(fn)(*args)
+
+  # 1. Scanned blocks routers: layers 0..interval-1, respecting config.param_scan_axis.
+  if "scanned_blocks_kernel" in gate_dict and _is_missing_in_raw("scanned_blocks_kernel"):
+    sb = decoder.get("scanned_blocks")
+    if isinstance(sb, dict):
+      r0_sb = [sb[f"layer_{j}"]["moe_block"]["gate"]["kernel"] for j in range(interval)]
+      target = gate_dict["scanned_blocks_kernel"]
+      target_dtype = target.dtype
+      scan_axis = int(config.param_scan_axis)
+
+      def _build_sb(*ks):
+        # Move scan axis to 0 -> [M, d, E]; stack j -> [M, interval, d, E]; repeat -> [extra_r, M, interval, d, E]
+        moved = [
+            jnp.moveaxis(k.astype(target_dtype), scan_axis, 0) if scan_axis != 0 else k.astype(target_dtype)
+            for k in ks
+        ]
+        stacked = jnp.stack(moved, axis=1)
+        return jnp.broadcast_to(stacked[None, ...], (extra_r,) + stacked.shape).copy()
+
+      built_sb = _copy_with_sharding(_build_sb, r0_sb, target)
+      if built_sb.shape != target.shape:
+        raise ValueError(
+            f"Initialized scanned_blocks_kernel shape {built_sb.shape} != expected {target.shape} "
+            f"(param_scan_axis={scan_axis})."
+        )
+      gate_dict["scanned_blocks_kernel"] = built_sb
+      max_logging.log(
+          f"Initialized decoder/loop_adapters/gate/scanned_blocks_kernel {tuple(target.shape)} from restored r=0 routers."
+      )
+
+  # 2. layers_0 routers (120L full-model looping): layers first_dense..interval-1, each 2D [d, E].
+  if "layers_0_kernel" in gate_dict and _is_missing_in_raw("layers_0_kernel"):
+    l0 = decoder.get("layers_0")
+    if isinstance(l0, dict):
+      for j in range(first_dense):
+        layer_j = l0.get(f"layer_{j}", {})
+        if isinstance(layer_j, dict) and layer_j.get("moe_block") is not None:
+          raise ValueError(f"Expected dense layer_{j} in layers_0 to have no moe_block, found one.")
+      r0_l0 = [l0[f"layer_{j}"]["moe_block"]["gate"]["kernel"] for j in range(first_dense, interval)]
+      target = gate_dict["layers_0_kernel"]
+      target_dtype = target.dtype
+
+      def _build_l0(*ks):
+        stacked = jnp.stack([k.astype(target_dtype) for k in ks], axis=0)  # [l0_moe, d, E]
+        return jnp.broadcast_to(stacked[None, ...], (extra_r,) + stacked.shape).copy()
+
+      built_l0 = _copy_with_sharding(_build_l0, r0_l0, target)
+      if built_l0.shape != target.shape:
+        raise ValueError(f"Initialized layers_0_kernel shape {built_l0.shape} != expected {target.shape}.")
+      gate_dict["layers_0_kernel"] = built_l0
+      max_logging.log(
+          f"Initialized decoder/loop_adapters/gate/layers_0_kernel {tuple(target.shape)} from restored r=0 routers."
+      )
+
+
 def setup_initial_state(
     data_iterator,
     config,
@@ -2043,6 +2150,8 @@ def setup_initial_state(
         return traverse_util.unflatten_dict(res_flat)
 
       sharded_aligned = _reshard_aligned(target_pure, raw_model_params)
+      if restored is None and int(getattr(config, "olmoe3_loop_repeats", 1)) > 1:
+        _init_olmoe3_loop_routers_from_r0(sharded_aligned, raw_model_params, config)
       nnx.update(target_model, sharded_aligned)
 
     if restored:

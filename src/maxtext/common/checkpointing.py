@@ -283,7 +283,15 @@ def _is_custom_projector_problem(path: str, want: dict) -> bool:
   return False
 
 
-def _raise_on_weight_mismatch(want, have, config=None):
+def _is_allowed_missing_loop_param(path: str, why: str) -> bool:
+  """Returns True strictly for missing leaves under decoder/loop_adapters/ during retrofit restore."""
+  if not why.startswith("missing"):
+    return False
+  parts = [p for p in path.replace(".", "/").split("/") if p and p != "params"]
+  return len(parts) >= 3 and parts[0] == "decoder" and parts[1] == "loop_adapters"
+
+
+def _raise_on_weight_mismatch(want, have, config=None, *, allow_missing_loop_params: bool = False):
   """Raises if the restored weights (`have`) don't match what the model expects (`want`).
 
   Both are pure dicts, so this works for any structure. `partial_restore` returns a weight the
@@ -297,6 +305,14 @@ def _raise_on_weight_mismatch(want, have, config=None):
 
   problems = _weight_mismatches(want, have)
   problems = [(p, why) for p, why in problems if not _is_custom_projector_problem(p, want)]
+  if allow_missing_loop_params:
+    skipped = [p for p, why in problems if _is_allowed_missing_loop_param(p, why)]
+    if skipped:
+      max_logging.log(
+          f"allow_missing_loop_params=True: keeping fresh init for {len(skipped)} missing "
+          f"decoder/loop_adapters/* leaves (e.g. {skipped[:3]})."
+      )
+      problems = [(p, why) for p, why in problems if not _is_allowed_missing_loop_param(p, why)]
   _raise_weight_problems(problems)
 
 
@@ -857,6 +873,7 @@ def load_state_if_possible(
         enable_single_replica_ckpt_restoring=bool(enable_single_replica_ckpt_restoring),
         convert_flat_moe_weights=bool(getattr(maxtext_config, "moe_flat_fsdp_weights", False)),
         colocated_python_checkpointing=bool(getattr(maxtext_config, "colocated_python_checkpointing", False)),
+        allow_missing_loop_params=bool(getattr(maxtext_config, "allow_missing_loop_params", False)),
     )
     return None, restored_params
   elif load_full_state_from_path != "":
@@ -1136,6 +1153,7 @@ def load_params_from_path(
     enable_single_replica_ckpt_restoring: bool = False,
     convert_flat_moe_weights: bool = False,
     colocated_python_checkpointing: bool = False,
+    allow_missing_loop_params: bool = False,
 ):
   """Load decode params from checkpoint at specified path.
 
@@ -1346,7 +1364,7 @@ def load_params_from_path(
   # Validate against everything the model needs. Rebuilding the expectation from the
   # post-filter request would excuse precisely the weight whose collection the checkpoint
   # lacked -- which is the silent corruption this check exists to catch, not an exemption.
-  _raise_on_weight_mismatch(want, restored_weights)
+  _raise_on_weight_mismatch(want, restored_weights, allow_missing_loop_params=allow_missing_loop_params)
   # Answer the other half of the question: did the model consume everything the checkpoint
   # offered? Compare against what is ON DISK; comparing against the restored tree can never
   # differ, because the restore only ever returns what was requested.
