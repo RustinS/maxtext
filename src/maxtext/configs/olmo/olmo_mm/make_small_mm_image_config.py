@@ -41,10 +41,10 @@ def main():
   ap.add_argument("--seed", type=int, default=34521)
   ap.add_argument("--work-dir", default="/tmp/olmo_mm_work")
   ap.add_argument("--out", required=True)
-  ap.add_argument("--mixture", choices=("v1", "v4", "v5"), default="v1", help="OLMo-core stage-2 image mixture")
+  ap.add_argument("--mixture", choices=("v1", "v4", "v5", "v6"), default="v1", help="OLMo-core stage-2 image mixture")
   ap.add_argument("--variant", default="base",
                   help="v4: olmo35_sft_mm_v4 variant (base = H306's v4; hires = H309's 24-crop document/OCR draws)")
-  ap.add_argument("--data-root", default=None, help="v4/v5: root of the copied v4 data tree (default: loader defaults)")
+  ap.add_argument("--data-root", default=None, help="v4/v5/v6: root of the copied v4 data tree (default: loader defaults)")
   ap.add_argument("--allow-placeholder-means", action="store_true",
                   help="v4: median v1 means for unmeasured sources (output marked PLACEHOLDER, not for launch)")
   ap.add_argument("--tokenizer-revision", default=None, help="replace the Tiny config's tokenizer_revision")
@@ -72,18 +72,21 @@ def main():
     mean_loss = dict(v1.MEAN_LOSS_WEIGHTS)
     config_mean_loss = {n: ds["mean_loss_weight"][n] for n in names}
     sources = {n: ds["sources"][n] for n in names}
-  elif args.mixture == "v5":
-    from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v5 as v5  # pylint: disable=import-outside-toplevel
+  elif args.mixture in ("v5", "v6"):
+    if args.mixture == "v5":
+      from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v5 as mix  # pylint: disable=import-outside-toplevel
+    else:
+      from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v6 as mix  # pylint: disable=import-outside-toplevel
 
-    names = list(v5.SOURCES)
-    missing = v5.missing_mean_tokens()
+    names = list(mix.SOURCES)
+    missing = mix.missing_mean_tokens()
     if missing:
-      raise SystemExit(f"{len(missing)} v5 sources have no measured means: {list(missing)}")
-    mean_loss = dict(v5.MEAN_LOSS_WEIGHTS)
+      raise SystemExit(f"{len(missing)} {args.mixture} sources have no measured means: {list(missing)}")
+    mean_loss = dict(mix.MEAN_LOSS_WEIGHTS)
     config_mean_loss = mean_loss
-    examples = v5.expected_examples(args.dose, mean_tokens=v5.MEAN_TOKENS)
+    examples = mix.expected_examples(args.dose, mean_tokens=mix.MEAN_TOKENS)
     sources = {
-        n: v5.build_source_config(n, max_sequence_length=args.seq, data_root=args.data_root).as_config_dict()
+        n: mix.build_source_config(n, max_sequence_length=args.seq, data_root=args.data_root).as_config_dict()
         for n in names
     }
   else:
@@ -130,9 +133,9 @@ def main():
       "make_small_mm_image_config.py from olmo35_mmsft_4n_emo256k_config.json; only dataset, data_loader and "
       "train_module.padding_input_token_id are read."
   )
-  if args.mixture == "v5":
-    note = note.replace("stage-2 v1 mixture", "stage-2 v5 mixture (olmo35_sft_mm_v5)")
-    note += f" Sources built by olmo35_sft_mm_v5.build_source_config (data_root={args.data_root})."
+  if args.mixture in ("v5", "v6"):
+    note = note.replace("stage-2 v1 mixture", f"stage-2 {args.mixture} mixture (olmo35_sft_mm_{args.mixture})")
+    note += f" Sources built by olmo35_sft_mm_{args.mixture}.build_source_config (data_root={args.data_root})."
   elif args.mixture == "v4":
     note = note.replace("stage-2 v1 mixture", "stage-2 v4 mixture (olmo35_sft_mm_v4)")
     note += f" Sources built by olmo35_sft_mm_v4.build_source_config (data_root={args.data_root})."
