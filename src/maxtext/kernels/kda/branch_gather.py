@@ -113,16 +113,23 @@ def _gather_pallas_impl(
   def _kernel(src_start_ref, valid_len_ref, blk0_ref, blk1_ref, out_ref):
     b = pl.program_id(0)
     c = pl.program_id(2)
-    s = src_start_ref[b, c]
     vlen = valid_len_ref[b, c]
-    r = lax.rem(s, _CHUNK)
-    shift = jnp.where(r == 0, jnp.int32(0), jnp.int32(2 * _CHUNK) - r)
-    cat = jnp.concatenate([blk0_ref[0], blk1_ref[0]], axis=0)
-    rolled = pltpu.roll(cat.astype(jnp.float32), shift, axis=0)
-    out = rolled[:_CHUNK, :]
-    row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, col_tile), 0)
-    out = jnp.where(row_idx < vlen, out, jnp.zeros_like(out))
-    out_ref[0] = out.astype(dtype)
+
+    @pl.when(vlen <= 0)
+    def _zero():
+      out_ref[0] = jnp.zeros((_CHUNK, col_tile), dtype=dtype)
+
+    @pl.when(vlen > 0)
+    def _active():
+      s = src_start_ref[b, c]
+      r = lax.rem(s, _CHUNK)
+      shift = jnp.where(r == 0, jnp.int32(0), jnp.int32(2 * _CHUNK) - r)
+      cat = jnp.concatenate([blk0_ref[0], blk1_ref[0]], axis=0)
+      rolled = pltpu.roll(cat.astype(jnp.float32), shift, axis=0)
+      out = rolled[:_CHUNK, :]
+      row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, col_tile), 0)
+      out = jnp.where(row_idx < vlen, out, jnp.zeros_like(out))
+      out_ref[0] = out.astype(dtype)
 
   def _b0_map(b, d, c, src_start_ref, _valid_len_ref):
     return (b, jnp.minimum(lax.div(src_start_ref[b, c], _CHUNK), n_t - 1), d)
@@ -160,7 +167,10 @@ def _scatter_pallas_impl(
   bsz, t_kda, dim = y.shape
   n_t = seq_len // _CHUNK
   n_kda = t_kda // _CHUNK
-  col_tile = dim if dim <= 512 else 256 if dim % 256 == 0 else _COL_TILE
+  if bsz == 1 and dim >= 2 * _COL_TILE:
+    col_tile = 256 if (dim >= 512 and dim % 256 == 0) else _COL_TILE
+  else:
+    col_tile = dim if dim <= 512 else 256 if dim % 256 == 0 else _COL_TILE
   n_col = dim // col_tile
   dtype = y.dtype
 
@@ -299,21 +309,31 @@ def _gather_4_pallas_impl(
   ):
     b = pl.program_id(0)
     c = pl.program_id(1)
-    s = src_start_ref[b, c]
     vlen = valid_len_ref[b, c]
-    r = lax.rem(s, _CHUNK)
-    shift = jnp.where(r == 0, jnp.int32(0), jnp.int32(2 * _CHUNK) - r)
 
-    def _roll_one(b0_r, b1_r, out_r, d_stream, dt):
-      cat = jnp.concatenate([b0_r[0], b1_r[0]], axis=0)
-      rolled = pltpu.roll(cat.astype(jnp.float32), shift, axis=0)[:_CHUNK, :]
-      row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, d_stream), 0)
-      out_r[0] = jnp.where(row_idx < vlen, rolled, jnp.zeros_like(rolled)).astype(dt)
+    @pl.when(vlen <= 0)
+    def _zero():
+      oq_ref[0] = jnp.zeros((_CHUNK, dims[0]), dtype=dtypes[0])
+      ok_ref[0] = jnp.zeros((_CHUNK, dims[1]), dtype=dtypes[1])
+      ov_ref[0] = jnp.zeros((_CHUNK, dims[2]), dtype=dtypes[2])
+      old_ref[0] = jnp.zeros((_CHUNK, dims[3]), dtype=dtypes[3])
 
-    _roll_one(q0_ref, q1_ref, oq_ref, dims[0], dtypes[0])
-    _roll_one(k0_ref, k1_ref, ok_ref, dims[1], dtypes[1])
-    _roll_one(v0_ref, v1_ref, ov_ref, dims[2], dtypes[2])
-    _roll_one(ld0_ref, ld1_ref, old_ref, dims[3], dtypes[3])
+    @pl.when(vlen > 0)
+    def _active():
+      s = src_start_ref[b, c]
+      r = lax.rem(s, _CHUNK)
+      shift = jnp.where(r == 0, jnp.int32(0), jnp.int32(2 * _CHUNK) - r)
+
+      def _roll_one(b0_r, b1_r, out_r, d_stream, dt):
+        cat = jnp.concatenate([b0_r[0], b1_r[0]], axis=0)
+        rolled = pltpu.roll(cat.astype(jnp.float32), shift, axis=0)[:_CHUNK, :]
+        row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, d_stream), 0)
+        out_r[0] = jnp.where(row_idx < vlen, rolled, jnp.zeros_like(rolled)).astype(dt)
+
+      _roll_one(q0_ref, q1_ref, oq_ref, dims[0], dtypes[0])
+      _roll_one(k0_ref, k1_ref, ok_ref, dims[1], dtypes[1])
+      _roll_one(v0_ref, v1_ref, ov_ref, dims[2], dtypes[2])
+      _roll_one(ld0_ref, ld1_ref, old_ref, dims[3], dtypes[3])
 
   def _b0_map(b, c, src_start_ref, _valid_len_ref):
     return (b, jnp.minimum(lax.div(src_start_ref[b, c], _CHUNK), n_t - 1), 0)
@@ -369,13 +389,398 @@ def _scatter_4_pallas_impl(
     seq_len: int,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-  """Fused double-buffered async 4-stream Pallas DMA scatter (exact adjoint of `_gather_4_pallas_impl`)."""
+  """Fused double-buffered async 4-stream Pallas DMA scatter (exact adjoint of `_gather_4_pallas_impl`).
+
+  When `B == 1`, splits strictly disjoint output tiles across both TPU MegaCores (`dimension_semantics =
+  ("parallel", "parallel", "arbitrary")`):
+    - `dq >= 256` (`dq == 256`): splits columns into two disjoint `128`-col tiles (`d in {0, 1}`); when
+      `dv == 256`, `v` is also column-split (`d in {0, 1}`), and when `dv == 128`, core `d == 0` exclusively
+      owns `v` via HBM async copy (zero write overlap, zero wasted DMA on core `d == 1`).
+    - `dq == 128`: splits by stream pair (`p == 0` exclusively owns `(q, k)`, `p == 1` exclusively owns
+      `(v, ld)`), with HBM async reads skipped completely on empty chunks (`vlen == 0`).
+  """
   bsz, t_kda, dq = yq.shape
   dv = yv.shape[2]
   n_t = seq_len // _CHUNK
   n_kda = t_kda // _CHUNK
   dtypes = (yq.dtype, yk.dtype, yv.dtype, yld.dtype)
   dims = (dq, dq, dv, dq)
+  out_shapes = (
+      jax.ShapeDtypeStruct((bsz, seq_len, dims[0]), dtypes[0]),
+      jax.ShapeDtypeStruct((bsz, seq_len, dims[1]), dtypes[1]),
+      jax.ShapeDtypeStruct((bsz, seq_len, dims[2]), dtypes[2]),
+      jax.ShapeDtypeStruct((bsz, seq_len, dims[3]), dtypes[3]),
+  )
+
+  if bsz == 1 and dq >= 2 * _COL_TILE:
+    q_tile = _COL_TILE
+    n_tile = dq // q_tile
+    split_v = dv == dq
+    v_tile = q_tile if split_v else dv
+
+    def _kernel_col_split(
+        src_start_ref,
+        valid_len_ref,
+        yq_ref, yk_ref, yv_ref, yld_ref,
+        oq_hbm, ok_hbm, ov_hbm, old_hbm,
+        qb0, qb1, qf,
+        kb0, kb1, kf,
+        vb0, vb1, vf,
+        ldb0, ldb1, ldf,
+        cur_blk_ref,
+        inflight_blk_ref,
+        sem_q, sem_k, sem_v, sem_ld,
+        *v_extra,
+    ):
+      b = pl.program_id(0)
+      d = pl.program_id(1)
+      c = pl.program_id(2)
+      q_streams = (
+          (yq_ref, oq_hbm, qb0, qb1, qf, sem_q, q_tile, dtypes[0]),
+          (yk_ref, ok_hbm, kb0, kb1, kf, sem_k, q_tile, dtypes[1]),
+          (yld_ref, old_hbm, ldb0, ldb1, ldf, sem_ld, q_tile, dtypes[3]),
+      )
+      if split_v:
+        all_streams = q_streams + ((yv_ref, ov_hbm, vb0, vb1, vf, sem_v, v_tile, dtypes[2]),)
+      else:
+        vtmp_ref, sem_vin = v_extra
+        all_streams = q_streams
+
+      @pl.when(c == 0)
+      def _init():
+        for _, _, b0_r, b1_r, _, _, d_s, dt in all_streams:
+          z = jnp.zeros((_CHUNK, d_s), dtype=dt)
+          b0_r[...] = z
+          b1_r[...] = z
+        if not split_v:
+
+          @pl.when(d == 0)
+          def _init_v():
+            zv = jnp.zeros((_CHUNK, v_tile), dtype=dtypes[2])
+            vb0[...] = zv
+            vb1[...] = zv
+
+        cur_blk_ref[0] = jnp.int32(0)
+        inflight_blk_ref[0] = jnp.int32(-1)
+
+      def _wait_inflight():
+        iblk = inflight_blk_ref[0]
+
+        @pl.when(iblk >= 0)
+        def _do_wait():
+          for _, out_hbm, _, _, flush_r, sem_r, d_s, _ in all_streams:
+            pltpu.make_async_copy(
+                flush_r,
+                out_hbm.at[b, pl.ds(iblk * _CHUNK, _CHUNK), pl.ds(d * d_s, d_s)],
+                sem_r,
+            ).wait()
+          if not split_v:
+
+            @pl.when(d == 0)
+            def _wait_v():
+              pltpu.make_async_copy(
+                  vf,
+                  ov_hbm.at[b, pl.ds(iblk * _CHUNK, _CHUNK), :],
+                  sem_v,
+              ).wait()
+
+          inflight_blk_ref[0] = jnp.int32(-1)
+
+      def _flush_one(blk_idx):
+        _wait_inflight()
+        for _, out_hbm, b0_r, b1_r, flush_r, sem_r, d_s, dt in all_streams:
+          flush_r[...] = b0_r[...]
+          b0_r[...] = b1_r[...]
+          b1_r[...] = jnp.zeros((_CHUNK, d_s), dtype=dt)
+          pltpu.make_async_copy(
+              flush_r,
+              out_hbm.at[b, pl.ds(blk_idx * _CHUNK, _CHUNK), pl.ds(d * d_s, d_s)],
+              sem_r,
+          ).start()
+        if not split_v:
+
+          @pl.when(d == 0)
+          def _flush_v():
+            vf[...] = vb0[...]
+            vb0[...] = vb1[...]
+            vb1[...] = jnp.zeros((_CHUNK, v_tile), dtype=dtypes[2])
+            pltpu.make_async_copy(
+                vf,
+                ov_hbm.at[b, pl.ds(blk_idx * _CHUNK, _CHUNK), :],
+                sem_v,
+            ).start()
+
+        inflight_blk_ref[0] = blk_idx
+
+      vlen = valid_len_ref[b, c]
+
+      @pl.when(vlen > 0)
+      def _accum():
+        if not split_v:
+
+          @pl.when(d == 0)
+          def _start_v_in():
+            pltpu.make_async_copy(yv_ref.at[b, pl.ds(c * _CHUNK, _CHUNK), :], vtmp_ref, sem_vin).start()
+
+        s = src_start_ref[b, c]
+        b0 = lax.div(s, _CHUNK)
+        r = lax.rem(s, _CHUNK)
+
+        def _cond(cur):
+          return (cur < b0) & (cur < n_t)
+
+        def _body(cur):
+          _flush_one(cur)
+          return cur + 1
+
+        cur_blk_ref[0] = lax.while_loop(_cond, _body, cur_blk_ref[0])
+
+        for y_r, _, b0_r, b1_r, _, _, d_s, dt in all_streams:
+          z = jnp.zeros((_CHUNK, d_s), dtype=dt)
+          row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, d_s), 0)
+          yc = jnp.where(row_idx < vlen, y_r[0], z)
+          rolled = pltpu.roll(jnp.concatenate([yc, z], axis=0).astype(jnp.float32), r, axis=0).astype(dt)
+          b0_r[...] = b0_r[...] + rolled[:_CHUNK, :]
+          b1_r[...] = b1_r[...] + rolled[_CHUNK:, :]
+
+        if not split_v:
+
+          @pl.when(d == 0)
+          def _accum_v():
+            pltpu.make_async_copy(yv_ref.at[b, pl.ds(c * _CHUNK, _CHUNK), :], vtmp_ref, sem_vin).wait()
+            zv = jnp.zeros((_CHUNK, v_tile), dtype=dtypes[2])
+            row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, v_tile), 0)
+            yc = jnp.where(row_idx < vlen, vtmp_ref[...], zv)
+            rolled = pltpu.roll(jnp.concatenate([yc, zv], axis=0).astype(jnp.float32), r, axis=0).astype(dtypes[2])
+            vb0[...] = vb0[...] + rolled[:_CHUNK, :]
+            vb1[...] = vb1[...] + rolled[_CHUNK:, :]
+
+      @pl.when(c == n_kda - 1)
+      def _finalize():
+        def _cond(cur):
+          return cur < n_t
+
+        def _body(cur):
+          _flush_one(cur)
+          return cur + 1
+
+        cur_blk_ref[0] = lax.while_loop(_cond, _body, cur_blk_ref[0])
+        _wait_inflight()
+
+    v_in_spec = (
+        pl.BlockSpec((1, _CHUNK, v_tile), lambda b, d, c, *_: (b, c, d))
+        if split_v
+        else pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    )
+    extra_scratch = [] if split_v else [pltpu.VMEM((_CHUNK, v_tile), dtypes[2]), pltpu.SemaphoreType.DMA]
+    return pl.pallas_call(
+        _kernel_col_split,
+        out_shape=out_shapes,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(bsz, n_tile, n_kda),
+            in_specs=[
+                pl.BlockSpec((1, _CHUNK, q_tile), lambda b, d, c, *_: (b, c, d)),
+                pl.BlockSpec((1, _CHUNK, q_tile), lambda b, d, c, *_: (b, c, d)),
+                v_in_spec,
+                pl.BlockSpec((1, _CHUNK, q_tile), lambda b, d, c, *_: (b, c, d)),
+            ],
+            out_specs=(
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            ),
+            scratch_shapes=[
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[0]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[0]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[0]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[1]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[1]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[1]),
+                pltpu.VMEM((_CHUNK, v_tile), dtypes[2]),
+                pltpu.VMEM((_CHUNK, v_tile), dtypes[2]),
+                pltpu.VMEM((_CHUNK, v_tile), dtypes[2]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[3]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[3]),
+                pltpu.VMEM((_CHUNK, q_tile), dtypes[3]),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+            ]
+            + extra_scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+        interpret=interpret,
+    )(chunk_src_start.astype(jnp.int32), chunk_valid_len.astype(jnp.int32), yq, yk, yv, yld)
+
+  if bsz == 1:
+    # dq == 128: split strictly disjoint output stream pairs across both MegaCores:
+    # p == 0 owns (q, k), p == 1 owns (v, ld). Inputs stay in HBM so each core only DMAs its own active chunks.
+    def _kernel_pair_split(
+        src_start_ref,
+        valid_len_ref,
+        yq_hbm, yk_hbm, yv_hbm, yld_hbm,
+        oq_hbm, ok_hbm, ov_hbm, old_hbm,
+        qb0, qb1, qf, qtmp,
+        kb0, kb1, kf, ktmp,
+        vb0, vb1, vf, vtmp,
+        ldb0, ldb1, ldf, ldtmp,
+        cur_blk_ref,
+        inflight_blk_ref,
+        sem_qin, sem_qout, sem_kin, sem_kout,
+        sem_vin, sem_vout, sem_ldin, sem_ldout,
+    ):
+      b = pl.program_id(0)
+      p = pl.program_id(1)
+      c = pl.program_id(2)
+      pair0 = (
+          (yq_hbm, oq_hbm, qb0, qb1, qf, qtmp, sem_qin, sem_qout, dims[0], dtypes[0]),
+          (yk_hbm, ok_hbm, kb0, kb1, kf, ktmp, sem_kin, sem_kout, dims[1], dtypes[1]),
+      )
+      pair1 = (
+          (yv_hbm, ov_hbm, vb0, vb1, vf, vtmp, sem_vin, sem_vout, dims[2], dtypes[2]),
+          (yld_hbm, old_hbm, ldb0, ldb1, ldf, ldtmp, sem_ldin, sem_ldout, dims[3], dtypes[3]),
+      )
+
+      def _run_pair(streams):
+        @pl.when(c == 0)
+        def _init():
+          for _, _, b0_r, b1_r, _, _, _, _, d_s, dt in streams:
+            z = jnp.zeros((_CHUNK, d_s), dtype=dt)
+            b0_r[...] = z
+            b1_r[...] = z
+          cur_blk_ref[0] = jnp.int32(0)
+          inflight_blk_ref[0] = jnp.int32(-1)
+
+        def _wait_inflight():
+          iblk = inflight_blk_ref[0]
+
+          @pl.when(iblk >= 0)
+          def _do_wait():
+            for _, out_hbm, _, _, flush_r, _, _, sem_out, _, _ in streams:
+              pltpu.make_async_copy(
+                  flush_r,
+                  out_hbm.at[b, pl.ds(iblk * _CHUNK, _CHUNK), :],
+                  sem_out,
+              ).wait()
+            inflight_blk_ref[0] = jnp.int32(-1)
+
+        def _flush_one(blk_idx):
+          _wait_inflight()
+          for _, out_hbm, b0_r, b1_r, flush_r, _, _, sem_out, d_s, dt in streams:
+            flush_r[...] = b0_r[...]
+            b0_r[...] = b1_r[...]
+            b1_r[...] = jnp.zeros((_CHUNK, d_s), dtype=dt)
+            pltpu.make_async_copy(
+                flush_r,
+                out_hbm.at[b, pl.ds(blk_idx * _CHUNK, _CHUNK), :],
+                sem_out,
+            ).start()
+          inflight_blk_ref[0] = blk_idx
+
+        vlen = valid_len_ref[b, c]
+
+        @pl.when(vlen > 0)
+        def _accum():
+          for in_hbm, _, _, _, _, tmp_r, sem_in, _, _, _ in streams:
+            pltpu.make_async_copy(in_hbm.at[b, pl.ds(c * _CHUNK, _CHUNK), :], tmp_r, sem_in).start()
+
+          s = src_start_ref[b, c]
+          b0 = lax.div(s, _CHUNK)
+          r = lax.rem(s, _CHUNK)
+
+          def _cond(cur):
+            return (cur < b0) & (cur < n_t)
+
+          def _body(cur):
+            _flush_one(cur)
+            return cur + 1
+
+          cur_blk_ref[0] = lax.while_loop(_cond, _body, cur_blk_ref[0])
+
+          for in_hbm, _, b0_r, b1_r, _, tmp_r, sem_in, _, d_s, dt in streams:
+            pltpu.make_async_copy(in_hbm.at[b, pl.ds(c * _CHUNK, _CHUNK), :], tmp_r, sem_in).wait()
+            z = jnp.zeros((_CHUNK, d_s), dtype=dt)
+            row_idx = lax.broadcasted_iota(jnp.int32, (_CHUNK, d_s), 0)
+            yc = jnp.where(row_idx < vlen, tmp_r[...], z)
+            rolled = pltpu.roll(jnp.concatenate([yc, z], axis=0).astype(jnp.float32), r, axis=0).astype(dt)
+            b0_r[...] = b0_r[...] + rolled[:_CHUNK, :]
+            b1_r[...] = b1_r[...] + rolled[_CHUNK:, :]
+
+        @pl.when(c == n_kda - 1)
+        def _finalize():
+          def _cond(cur):
+            return cur < n_t
+
+          def _body(cur):
+            _flush_one(cur)
+            return cur + 1
+
+          cur_blk_ref[0] = lax.while_loop(_cond, _body, cur_blk_ref[0])
+          _wait_inflight()
+
+      @pl.when(p == 0)
+      def _p0():
+        _run_pair(pair0)
+
+      @pl.when(p == 1)
+      def _p1():
+        _run_pair(pair1)
+
+    return pl.pallas_call(
+        _kernel_pair_split,
+        out_shape=out_shapes,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(bsz, 2, n_kda),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            ],
+            out_specs=(
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            ),
+            scratch_shapes=[
+                pltpu.VMEM((_CHUNK, dims[0]), dtypes[0]),
+                pltpu.VMEM((_CHUNK, dims[0]), dtypes[0]),
+                pltpu.VMEM((_CHUNK, dims[0]), dtypes[0]),
+                pltpu.VMEM((_CHUNK, dims[0]), dtypes[0]),
+                pltpu.VMEM((_CHUNK, dims[1]), dtypes[1]),
+                pltpu.VMEM((_CHUNK, dims[1]), dtypes[1]),
+                pltpu.VMEM((_CHUNK, dims[1]), dtypes[1]),
+                pltpu.VMEM((_CHUNK, dims[1]), dtypes[1]),
+                pltpu.VMEM((_CHUNK, dims[2]), dtypes[2]),
+                pltpu.VMEM((_CHUNK, dims[2]), dtypes[2]),
+                pltpu.VMEM((_CHUNK, dims[2]), dtypes[2]),
+                pltpu.VMEM((_CHUNK, dims[2]), dtypes[2]),
+                pltpu.VMEM((_CHUNK, dims[3]), dtypes[3]),
+                pltpu.VMEM((_CHUNK, dims[3]), dtypes[3]),
+                pltpu.VMEM((_CHUNK, dims[3]), dtypes[3]),
+                pltpu.VMEM((_CHUNK, dims[3]), dtypes[3]),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+        interpret=interpret,
+    )(chunk_src_start.astype(jnp.int32), chunk_valid_len.astype(jnp.int32), yq, yk, yv, yld)
 
   def _kernel(
       src_start_ref,
@@ -473,12 +878,7 @@ def _scatter_4_pallas_impl(
 
   return pl.pallas_call(
       _kernel,
-      out_shape=(
-          jax.ShapeDtypeStruct((bsz, seq_len, dims[0]), dtypes[0]),
-          jax.ShapeDtypeStruct((bsz, seq_len, dims[1]), dtypes[1]),
-          jax.ShapeDtypeStruct((bsz, seq_len, dims[2]), dtypes[2]),
-          jax.ShapeDtypeStruct((bsz, seq_len, dims[3]), dtypes[3]),
-      ),
+      out_shape=out_shapes,
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=2,
           grid=(bsz, n_kda),

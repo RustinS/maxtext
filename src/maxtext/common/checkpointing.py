@@ -1446,7 +1446,7 @@ def _handle_post_checkpoint_preemption(checkpoint_manager, step, force_ckpt_save
   if force_ckpt_save or is_preempted:
     wait_until_finished(checkpoint_manager)
   if is_preempted:
-    raise exceptions.StopTraining("Job received termination signal (SIGTERM).")
+    raise exceptions.StopTraining("Job received termination signal (SIGTERM).", exit_code=143)
 
 
 @contextlib.contextmanager

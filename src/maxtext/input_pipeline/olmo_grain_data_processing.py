@@ -88,10 +88,11 @@ def _detect_resumed_step(config) -> int:
   # so committed directory S means S + 1 batches (0..S) were already consumed and resume starts at S + 1.
   # Walk newest-first and skip uncommitted/failed Orbax saves (which have _CHECKPOINT_METADATA or items/
   # without commit_success.txt) so the dataloader stays aligned with Orbax CheckpointManager.latest_step().
+  is_gcs = str(ckpt_dir).startswith("gs://")
   for step, p in step_dirs:
     if (p / "commit_success.txt").exists() or (p / "items" / "commit_success.txt").exists():
       return step + 1
-    if not ((p / "_CHECKPOINT_METADATA").exists() or (p / "items").exists()):
+    if not is_gcs and not ((p / "_CHECKPOINT_METADATA").exists() or (p / "items").exists()):
       return step + 1
   return 0
 

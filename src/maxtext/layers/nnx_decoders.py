@@ -3126,7 +3126,17 @@ class NNXDecoder(nnx.Module):
       self.sow(nnx.Intermediate, "moe_max_load_ratio", all_mlr)
     self.sow(nnx.Intermediate, "loop_exit_hidden_states", exit_states)
 
-    # Compact stop-gradient diagnostic telemetry for W&B Phase 0 gates.
+    # Compact stop-gradient diagnostic telemetry for W&B Phase 0 & Hero 355B health gates.
+    _dn_parts = []
+    _ddt_parts = []
+    if include_l0:
+      _dn_parts.append(adapters.delta_norm_l0[...].astype(jnp.float32).reshape(-1))
+      _ddt_parts.append(adapters.delta_dt_bias_l0[...].astype(jnp.float32).reshape(-1))
+    if num_scanned_cycles > 0:
+      _dn_parts.append(adapters.delta_norm_sb[...].astype(jnp.float32).reshape(-1))
+      _ddt_parts.append(adapters.delta_dt_bias_sb[...].astype(jnp.float32).reshape(-1))
+    _dn_all = jnp.concatenate(_dn_parts, axis=0) if _dn_parts else jnp.zeros((1,), jnp.float32)
+    _ddt_all = jnp.concatenate(_ddt_parts, axis=0) if _ddt_parts else jnp.zeros((1,), jnp.float32)
     diag: dict[str, jax.Array] = {
         "h_rms_entry": h_rms_entry,
         "w_aux_r": jax.lax.stop_gradient(w_aux_all),
@@ -3137,6 +3147,10 @@ class NNXDecoder(nnx.Module):
         "beta_anchor_rms": jax.lax.stop_gradient(
             jnp.sqrt(jnp.mean(jnp.square(adapters.beta_anchor[...].astype(jnp.float32)), axis=-1))
         ),
+        "delta_norm_min": jax.lax.stop_gradient(jnp.min(_dn_all)),
+        "delta_dt_bias_rms": jax.lax.stop_gradient(jnp.sqrt(jnp.mean(jnp.square(_ddt_all)))),
+        "delta_dt_bias_absmax": jax.lax.stop_gradient(jnp.max(jnp.abs(_ddt_all))),
+        "norm_h_scale_min": jax.lax.stop_gradient(jnp.min(norm_h_scale)),
     }
     if repeats >= 3:
       g1, g2 = jax.lax.stop_gradient(gamma_extra[0]), jax.lax.stop_gradient(gamma_extra[1])

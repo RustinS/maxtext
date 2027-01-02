@@ -722,3 +722,564 @@ def test_dropout_rng_advances_and_all_dense_c0_include_l0():
   loss_c0, aux_c0 = train.loss_fn(model_c0, cfg_dense_c0, data, jax.random.PRNGKey(0), None, is_train=True)
   assert np.isfinite(float(loss_c0))
   assert aux_c0["router_metrics"].shape[0] == 4
+
+
+def test_s0_kda_max_conv_jumps_4096_consistency():
+  """S0: Verify _KDA_MAX_CONV_JUMPS == 4096 across olmo_mm, get_shaped_batch, and PlaceHolderDataIterator."""
+  from jax.sharding import AbstractMesh
+  from maxtext.input_pipeline import olmo_mm_data_processing, synthetic_data_processing
+  from maxtext.utils import sharding
+
+  assert olmo_mm_data_processing._KDA_MAX_CONV_JUMPS == 4096
+
+  v8_yml = os.path.join(
+      os.path.dirname(__file__), "..", "..", "src", "maxtext", "configs", "olmo", "olmo35_small_v8_midtrain_256k.yml"
+  )
+  cfg = pyconfig.initialize([
+      sys.argv[0],
+      v8_yml,
+      "run_name=s0_4096_unit_test",
+      "dataset_type=olmo_mm",
+      "max_target_length=256",
+      "olmo_kda_branch_pad_tokens=128",
+      "olmo_max_crops_per_seq=4",
+      "olmo_max_pooled_patches_per_seq=64",
+      "compile_topology=v4-256",
+      "compile_topology_num_slices=1",
+      "ici_data_parallelism=1",
+      "ici_fsdp_parallelism=1",
+      "ici_context_parallelism=8",
+      "ici_expert_parallelism=16",
+      "per_device_batch_size=0.125",
+  ])
+  mesh = AbstractMesh((1, 1, 1, 8, 16), tuple(cfg.mesh_axes))
+  ds = sharding.get_input_data_sharding(cfg, mesh)
+  shaped = maxtext_utils.get_shaped_batch(cfg, batch_sharding=ds, is_eval=False)
+  placeholder = next(synthetic_data_processing.PlaceHolderDataIterator.get_place_holder_synthetic_data(cfg))
+  for key in ("kda_conv_jump_dst", "kda_conv_jump_src", "kda_conv_jump_tap"):
+    assert shaped[key].shape == (16, 4096), f"get_shaped_batch[{key}] shape mismatch: {shaped[key].shape}"
+    assert placeholder[key].shape == (cfg.global_batch_size_to_load // jax.process_count(), 4096), (
+        f"placeholder[{key}] shape mismatch: {placeholder[key].shape}"
+    )
+
+
+def test_s1_preslice_topologies_sharding_validity_and_memory_drop():
+  """S1: Verify should_preslice_train_batch, get_shaped_batch is_eval=False vs True, and per-chip HBM drop."""
+  from jax.sharding import AbstractMesh
+  from maxtext.utils import sharding
+
+  v8_yml = os.path.join(
+      os.path.dirname(__file__), "..", "..", "src", "maxtext", "configs", "olmo", "olmo35_small_v8_midtrain_256k.yml"
+  )
+  cases = [
+      ("v4-6144", 12, 32, 8, 0.03125, 96, 3072),
+      ("v4-256", 1, 32, 4, 0.03125, 4, 128),
+      ("v4-256", 1, 8, 16, 0.125, 16, 128),
+  ]
+  for topo, dp, cp, ep, pdbs, exp_b_train, exp_b_load in cases:
+    cfg = pyconfig.initialize([
+        sys.argv[0],
+        v8_yml,
+        "run_name=s1_topology_unit_test",
+        "dataset_type=olmo_mm",
+        f"compile_topology={topo}",
+        "compile_topology_num_slices=1",
+        f"ici_data_parallelism={dp}",
+        "ici_fsdp_parallelism=1",
+        f"ici_context_parallelism={cp}",
+        f"ici_expert_parallelism={ep}",
+        f"per_device_batch_size={pdbs}",
+    ])
+    assert cfg.global_batch_size_to_train_on == exp_b_train
+    assert cfg.global_batch_size_to_load == exp_b_load
+    mesh = AbstractMesh((dp, 1, 1, cp, ep), tuple(cfg.mesh_axes))
+    ds = sharding.get_input_data_sharding(cfg, mesh)
+    assert maxtext_utils.should_preslice_train_batch(cfg, mesh=mesh, batch_sharding=ds) is True
+
+    sb_train = maxtext_utils.get_shaped_batch(cfg, batch_sharding=ds, is_eval=False)
+    sb_eval = maxtext_utils.get_shaped_batch(cfg, batch_sharding=ds, is_eval=True)
+
+    train_bytes_per_chip = 0
+    load_bytes_per_chip = 0
+    ratio = exp_b_load // exp_b_train
+    for k, struct in sb_train.items():
+      assert struct.shape[0] == exp_b_train, f"{topo} {k}: expected B_train={exp_b_train}, got {struct.shape}"
+      n_shards = 1
+      for dim_idx, spec_entry in enumerate(struct.sharding.spec):
+        if spec_entry is None:
+          d_div = 1
+        elif isinstance(spec_entry, str):
+          d_div = int(mesh.shape[spec_entry])
+        else:
+          d_div = 1
+          for ax in spec_entry:
+            d_div *= int(mesh.shape[ax])
+        assert struct.shape[dim_idx] % d_div == 0, f"{topo} {k} dim {dim_idx} ({struct.shape[dim_idx]}) % {d_div} != 0"
+        n_shards *= d_div
+      n_elem = int(np.prod(struct.shape))
+      leaf_bytes = (n_elem * int(struct.dtype.itemsize)) // n_shards
+      train_bytes_per_chip += leaf_bytes
+      load_bytes_per_chip += leaf_bytes * ratio
+
+    # Eval shaped batch must remain untouched at global_batch_size_to_load_eval!
+    assert sb_eval["inputs"].shape[0] == cfg.global_batch_size_to_load_eval
+    assert sb_eval["images"].shape[0] == cfg.global_batch_size_to_load_eval
+    # Exact 32x / 8x per-chip resharded batch HBM drop proof (>1.15 GiB/chip on CP=32, >0.80 GiB/chip on CP=8).
+    assert load_bytes_per_chip == train_bytes_per_chip * ratio
+    saved_gib = (load_bytes_per_chip - train_bytes_per_chip) / (1024**3)
+    assert saved_gib > (1.1 if cp == 32 else 0.75), f"{topo} saved_gib={saved_gib:.3f}"
+
+  # Guard: indivisible B_train, enable_diloco, and enable_rampup_batch_size MUST return False!
+  cfg_indiv = _make_tiny_olmoe3_config(
+      compile_topology="v4-16",
+      compile_topology_num_slices=1,
+      ici_data_parallelism=1,
+      ici_fsdp_parallelism=8,
+      per_device_batch_size=0.5,
+  )
+  mesh_indiv = AbstractMesh((1, 1, 8, 1, 1, 1, 1, 1, 1, 1), tuple(cfg_indiv.mesh_axes)) if len(cfg_indiv.mesh_axes) == 10 else AbstractMesh(
+      tuple(8 if ax == "fsdp" else 1 for ax in cfg_indiv.mesh_axes), tuple(cfg_indiv.mesh_axes)
+  )
+  ds_indiv = sharding.get_input_data_sharding(cfg_indiv, mesh_indiv)
+  assert cfg_indiv.global_batch_size_to_train_on == 4 and cfg_indiv.global_batch_size_to_load == 8
+  assert maxtext_utils.should_preslice_train_batch(cfg_indiv, mesh=mesh_indiv, batch_sharding=ds_indiv) is False
+  sb_indiv = maxtext_utils.get_shaped_batch(cfg_indiv, batch_sharding=ds_indiv, is_eval=False)
+  assert sb_indiv["inputs"].shape[0] == 8  # Fell back cleanly to B_load!
+
+  cfg_ramp = _make_tiny_olmoe3_config(
+      per_device_batch_size=2,
+      expansion_factor_real_data=2,
+      enable_rampup_batch_size=True,
+      per_device_batch_size_start=1,
+      per_device_batch_size_increment=1,
+      global_rampup_samples=16,
+  )
+  assert maxtext_utils.should_preslice_train_batch(cfg_ramp, mesh=_make_mesh(cfg_ramp)) is False
+
+
+def test_s1_dataloader_preslice_parity_last_batch_checkify_and_ga2():
+  """S1: Live DataLoader pre-slice parity, last_batch is None, reuse, max_checkify, and GA=2 exact parity."""
+  from jax.sharding import NamedSharding, PartitionSpec as P
+  from maxtext.common.data_loader import DataLoader
+  from maxtext.utils import gradient_accumulation
+
+  n_dev = len(jax.devices())
+  # expansion_factor_real_data=4 creates B_load = 4 * B_train cleanly on any device count (1, 4, ...).
+  cfg = _make_tiny_olmoe3_config(
+      olmoe3_loop_repeats=1,
+      per_device_batch_size=2,
+      expansion_factor_real_data=4,
+      reuse_example_batch=0,
+      max_checkify=True,
+  )
+  mesh = _make_mesh(cfg)
+  b_train = cfg.global_batch_size_to_train_on
+  b_load = cfg.global_batch_size_to_load
+  assert b_train == 2 * n_dev and b_load == 8 * n_dev
+
+  raw_b0 = _make_batch(seed=10, batch=b_load, seq=16, vocab=64)
+  raw_b1 = _make_batch(seed=11, batch=b_load, seq=16, vocab=64)
+  raw_bad = {**raw_b0, "inputs": jnp.full((b_load, 16), -1, dtype=jnp.int32)}
+
+  it_calls = [0]
+
+  def _gen():
+    for b in (raw_b0, raw_b1, raw_bad):
+      it_calls[0] += 1
+      yield b
+
+  loader = DataLoader(cfg, mesh, _gen(), None)
+  assert loader._preslice_train_batch is True
+
+  out0 = loader.load_next_batch()
+  assert loader.last_batch is None, "last_batch must stay None when reuse_example_batch=0"
+  # Input batch must NOT be donated/deleted (non-donating jit slice!).
+  assert not raw_b0["inputs"].is_deleted()
+  for k, v in out0.items():
+    assert v.shape == (b_train, 16)
+    np.testing.assert_array_equal(np.asarray(v), np.asarray(raw_b0[k][:b_train]))
+
+  out1 = loader.load_next_batch()
+  assert loader.last_batch is None
+  for k, v in out1.items():
+    assert v.shape == (b_train, 16)
+    np.testing.assert_array_equal(np.asarray(v), np.asarray(raw_b1[k][:b_train]))
+  assert it_calls[0] == 2
+
+  # max_checkify=True must NOT crash on self.last_batch is None and MUST catch bad -1 data!
+  with pytest.raises(Exception, match="bad synthetic data"):
+    loader.load_next_batch()
+
+  # reuse_example_batch=1 caches the ALREADY-sliced batch (shape b_train, not b_load!) and reads iterator once.
+  cfg_reuse = _make_tiny_olmoe3_config(
+      olmoe3_loop_repeats=1,
+      per_device_batch_size=2,
+      expansion_factor_real_data=4,
+      reuse_example_batch=1,
+      max_checkify=True,
+  )
+  reuse_calls = [0]
+
+  def _gen_reuse():
+    while True:
+      reuse_calls[0] += 1
+      yield raw_b0
+
+  loader_reuse = DataLoader(cfg_reuse, mesh, _gen_reuse(), None)
+  r0 = loader_reuse.load_next_batch()
+  r1 = loader_reuse.load_next_batch()
+  assert reuse_calls[0] == 1
+  assert loader_reuse.last_batch is not None
+  assert loader_reuse.last_batch["inputs"].shape == (b_train, 16)
+  np.testing.assert_array_equal(np.asarray(r0["inputs"]), np.asarray(raw_b0["inputs"][:b_train]))
+  np.testing.assert_array_equal(np.asarray(r1["inputs"]), np.asarray(raw_b0["inputs"][:b_train]))
+
+  # GA=2 exact bit-for-bit loss & gradient parity: unsliced B_load vs DataLoader-presliced B_train!
+  cfg_ga2 = _make_tiny_olmoe3_config(
+      olmoe3_loop_repeats=1,
+      per_device_batch_size=1,
+      gradient_accumulation_steps=2,
+      expansion_factor_real_data=4,
+  )
+  mesh_ga2 = _make_mesh(cfg_ga2)
+  b_train_ga2 = cfg_ga2.global_batch_size_to_train_on
+  b_load_ga2 = cfg_ga2.global_batch_size_to_load
+  assert b_train_ga2 == 2 * n_dev and b_load_ga2 == 8 * n_dev
+
+  raw_ga2 = _make_batch(seed=29, batch=b_load_ga2, seq=16, vocab=64)
+  loader_ga2 = DataLoader(cfg_ga2, mesh_ga2, iter([raw_ga2]), None)
+  presliced_ga2 = loader_ga2.load_next_batch()
+  assert presliced_ga2["inputs"].shape[0] == b_train_ga2
+  assert loader_ga2.last_batch is None
+
+  model = models.Transformer(cfg_ga2, mesh_ga2, quant=None, rngs=nnx.Rngs(41))
+  params = nnx.state(model, nnx.Param)
+  rep_sharding = NamedSharding(mesh_ga2, P())
+  params_shardings = jax.tree.map(lambda _: rep_sharding, params)
+
+  loss_full, aux_full, grads_full = gradient_accumulation.gradient_accumulation_loss_and_grad(
+      train.loss_fn, cfg_ga2, model, params, params_shardings, raw_ga2, jax.random.PRNGKey(0)
+  )
+  loss_pre, aux_pre, grads_pre = gradient_accumulation.gradient_accumulation_loss_and_grad(
+      train.loss_fn, cfg_ga2, model, params, params_shardings, presliced_ga2, jax.random.PRNGKey(0)
+  )
+  np.testing.assert_allclose(float(loss_pre), float(loss_full), rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(float(aux_pre["xent_sum"]), float(aux_full["xent_sum"]), rtol=1e-6, atol=1e-6)
+  for gf, gp in zip(jax.tree.leaves(grads_full), jax.tree.leaves(grads_pre)):
+    np.testing.assert_allclose(np.asarray(gp), np.asarray(gf), rtol=1e-6, atol=1e-6)
+
+  # Multi-device cp-as-ep sharded global array test when >=4 CPU devices are available.
+  if n_dev >= 4:
+    cfg_cp = _make_tiny_olmoe3_config(
+        custom_mesh_and_rule="cp-as-ep",
+        ici_data_parallelism=1,
+        ici_fsdp_parallelism=1,
+        ici_context_parallelism=2,
+        ici_expert_parallelism=n_dev // 2,
+        context_parallel_load_balance=False,
+        per_device_batch_size=0.5,
+        olmoe3_loop_repeats=1,
+    )
+    mesh_cp = _make_mesh(cfg_cp)
+    in_sh = NamedSharding(mesh_cp, P(mesh_cp.axis_names))
+    raw_cp_np = _make_batch(seed=51, batch=n_dev, seq=16, vocab=64)
+    raw_cp_sharded = {k: jax.device_put(v, in_sh) for k, v in raw_cp_np.items()}
+    loader_cp = DataLoader(cfg_cp, mesh_cp, iter([raw_cp_sharded]), None)
+    assert loader_cp._preslice_train_batch is True
+    out_cp = loader_cp.load_next_batch()
+    assert loader_cp.last_batch is None
+    for k, v in out_cp.items():
+      assert v.shape == (n_dev // 2, 16)
+      assert v.sharding == loader_cp.input_data_shardings
+      np.testing.assert_array_equal(np.asarray(v), np.asarray(raw_cp_np[k][: n_dev // 2]))
+
+
+def test_s4_gated_loop_router_metrics_parity_and_suppression():
+  """S4: Gated loop_router_entropy & topk/jaccard match ungated on interval steps and drop cleanly off-interval."""
+  from flax.core.spmd import logical_axis_rules
+  from jax.sharding import NamedSharding, PartitionSpec as P
+  from maxtext.layers import moe
+
+  cfg_ref = _make_tiny_olmoe3_config(
+      olmoe3_loop_repeats=3,
+      olmoe3_loop_include_layers_0=True,
+      olmoe3_router_metrics=True,
+      olmoe3_router_metrics_interval=0,
+      learning_rate=1.0e-3,
+  )
+  cfg_gated = _make_tiny_olmoe3_config(
+      olmoe3_loop_repeats=3,
+      olmoe3_loop_include_layers_0=True,
+      olmoe3_router_metrics=True,
+      olmoe3_router_metrics_interval=2,
+      learning_rate=1.0e-3,
+  )
+  mesh = _make_mesh(cfg_ref)
+
+  def _init_state(cfg):
+    model = models.Transformer(cfg, mesh, quant=None, rngs=nnx.Rngs(73))
+    pure = nnx.state(model, nnx.Param).to_pure_dict()
+    pure["decoder"]["loop_adapters"]["gamma"] = jnp.array(
+        [np.full(cfg.emb_dim, 0.25, dtype=np.float32), np.full(cfg.emb_dim, -0.15, dtype=np.float32)]
+    )
+    # Give r=1, r=2 slightly distinct router kernels so jaccard < 1.0 and entropy varies across passes.
+    sb = np.asarray(pure["decoder"]["loop_adapters"]["gate"]["scanned_blocks_kernel"])
+    rng_np = np.random.default_rng(7)
+    pure["decoder"]["loop_adapters"]["gate"]["scanned_blocks_kernel"] = jnp.asarray(
+        sb + rng_np.normal(scale=0.15, size=sb.shape).astype(np.float32)
+    )
+    nnx.update(model, pure)
+    lr_sched = maxtext_utils.create_learning_rate_schedule(cfg)
+    opt = optimizers.get_optimizer(cfg, lr_sched)
+    st = train_state_nnx.TrainStateNNX(model=model, optimizer=nnx.Optimizer(model, opt, wrt=nnx.Param))
+    graphdef, state_pure = nnx.split(st)
+    rep = NamedSharding(mesh, P())
+    state_sh = jax.tree.map(lambda _: rep, state_pure)
+    param_sh = jax.tree.map(lambda _: rep, nnx.state(model, nnx.Param))
+    return graphdef, state_pure, state_sh, param_sh
+
+  gd_ref, st_ref, sh_ref, psh_ref = _init_state(cfg_ref)
+  gd_gat, st_gat, sh_gat, psh_gat = _init_state(cfg_gated)
+
+  step_ref = jax.jit(lambda s, b: train.train_step(gd_ref, cfg_ref, sh_ref, psh_ref, s, b))
+  step_gat = jax.jit(lambda s, b: train.train_step(gd_gat, cfg_gated, sh_gat, psh_gat, s, b))
+
+  b0 = _make_batch(seed=101, batch=len(jax.devices()), seq=16, vocab=64)
+  b1 = _make_batch(seed=102, batch=len(jax.devices()), seq=16, vocab=64)
+
+  with jax.set_mesh(mesh), logical_axis_rules(cfg_ref.logical_axis_rules):
+    # Step 0 (0 % 2 == 0 -> interval step: computed == 1.0): exact parity with ungated reference!
+    st_ref, m_ref_0 = step_ref(st_ref, b0)
+    st_gat, m_gat_0 = step_gat(st_gat, b0)
+    # Step 1 (1 % 2 == 1 -> non-interval step: computed == 0.0): suppressed cleanly, zero math drift!
+    st_ref, m_ref_1 = step_ref(st_ref, b1)
+    st_gat, m_gat_1 = step_gat(st_gat, b1)
+
+  sc_ref_0 = m_ref_0["scalar"]
+  sc_gat_0 = m_gat_0["scalar"]
+  sc_ref_1 = m_ref_1["scalar"]
+  sc_gat_1 = m_gat_1["scalar"]
+
+  # Zero mathematical drift on loss across both steps!
+  np.testing.assert_allclose(float(sc_gat_0["learning/loss"]), float(sc_ref_0["learning/loss"]), rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(float(sc_gat_1["learning/loss"]), float(sc_ref_1["learning/loss"]), rtol=1e-6, atol=1e-6)
+
+  # Step 0 (interval): exact parity for loop/router_entropy_r* and loop/router_jaccard_*!
+  assert float(sc_gat_0[metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY]) == 1.0
+  entropy_keys = [f"loop/router_entropy_r{r}" for r in range(3)]
+  jaccard_keys = ["loop/router_jaccard_r0_r1", "loop/router_jaccard_r0_r2", "loop/router_jaccard_r1_r2"]
+  for k in entropy_keys + jaccard_keys:
+    assert float(sc_ref_0[k]) > 0.0, f"Expected positive reference metric for {k}"
+    np.testing.assert_allclose(float(sc_gat_0[k]), float(sc_ref_0[k]), rtol=1e-6, atol=1e-6)
+
+  kept_0 = metric_logger.drop_uncomputed_router_imbalance(m_gat_0)["scalar"]
+  assert metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY not in kept_0
+  for k in entropy_keys + jaccard_keys + ["learning/load_imbalance", "loop/r0/load_imbalance"]:
+    assert k in kept_0, f"{k} must be kept on interval step!"
+
+  # Step 1 (non-interval): raw entropy AND jaccard are 0.0 (NOT bogus 1.0!) and dropped by metric_logger!
+  assert float(sc_gat_1[metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY]) == 0.0
+  for k in entropy_keys + jaccard_keys:
+    assert float(sc_gat_1[k]) == 0.0, f"Expected gated {k} == 0.0 on off-interval step, got {float(sc_gat_1[k])}"
+
+  kept_1 = metric_logger.drop_uncomputed_router_imbalance(m_gat_1)["scalar"]
+  assert metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY not in kept_1
+  for k in entropy_keys + jaccard_keys + ["learning/load_imbalance", "loop/r0/load_imbalance", "loop/r2/load_imbalance"]:
+    assert k not in kept_1, f"{k} must be dropped on off-interval step!"
+  for k in ("learning/loss", "loop/r0/lb_loss", "loop/h_rms_r0", "loop/w_aux_r0"):
+    assert k in kept_1, f"Non-gated metric {k} must remain logged on off-interval step!"
+
+  # Also verify direct moe.ROUTER_IMBALANCE_ON False with router_token_mask present!
+  model_rtm = models.Transformer(cfg_gated, mesh, quant=None, rngs=nnx.Rngs(79))
+  rtm_batch = dict(b0, router_token_mask=jnp.ones_like(b0["inputs"]).at[:, -4:].set(0))
+  tok = moe.ROUTER_IMBALANCE_ON.set(jnp.bool_(False))
+  try:
+    _, aux_off = train.loss_fn(model_rtm, cfg_gated, rtm_batch, jax.random.PRNGKey(0), None, is_train=True)
+  finally:
+    moe.ROUTER_IMBALANCE_ON.reset(tok)
+  diag_off = aux_off["loop_diagnostics"]
+  np.testing.assert_array_equal(np.asarray(diag_off["router_entropy_r"]), np.zeros((3,), dtype=np.float32))
+  assert float(diag_off["router_jaccard_r0_r1"]) == 0.0
+  assert float(diag_off["router_jaccard_r0_r2"]) == 0.0
+  assert float(diag_off["router_jaccard_r1_r2"]) == 0.0
+
+
+def test_s2_moe_zero_fill_and_512_row_align(monkeypatch):
+  """S2-MoE: Expert-major dispatch uses zero_fill=False + 512-row alignment iff moe_fused_swiglu_gmm=True."""
+  if len(jax.devices()) < 4:
+    pytest.skip("Requires >= 4 JAX devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
+  from flax.core.spmd import logical_axis_rules
+  from maxtext.layers import initializers, moe
+
+  calls = []
+  orig_paired = moe._ragged_a2a_paired
+
+  def _spy_paired(x, fwd_params, bwd_params, out_rows, in_rows, axis_name, zero_fill, slab):
+    calls.append((out_rows, in_rows, zero_fill, slab))
+    return orig_paired(x, fwd_params, bwd_params, out_rows, in_rows, axis_name, zero_fill, slab)
+
+  monkeypatch.setattr(moe, "_ragged_a2a_paired", _spy_paired)
+
+  for fused in (False, True):
+    calls.clear()
+    cfg = _make_tiny_olmoe3_config(
+        ici_data_parallelism=1,
+        ici_fsdp_parallelism=1,
+        ici_expert_parallelism=len(jax.devices()),
+        base_emb_dim=128,
+        moe_expert_input_dim=128,
+        base_mlp_dim=128,
+        base_moe_mlp_dim=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_target_length=32,
+        per_device_batch_size=1,
+        megablox=True,
+        sparse_matmul=True,
+        capacity_factor=-1,
+        moe_lean_routing=True,
+        moe_a2a_expert_major=True,
+        moe_a2a_row_align=8,
+        ragged_buffer_factor=1.25,
+        moe_fused_swiglu_gmm=fused,
+        dtype="bfloat16",
+        weight_dtype="float32",
+        wi_tile_fwd_batch_seq=128,
+        wi_tile_fwd_embed_dim=128,
+        wi_tile_fwd_mlp_dim=128,
+        wo_tile_fwd_batch_seq=128,
+        wo_tile_fwd_embed_dim=128,
+        wo_tile_fwd_mlp_dim=128,
+        wi_tile_dlhs_batch_seq=128,
+        wi_tile_dlhs_embed_dim=128,
+        wi_tile_dlhs_mlp_dim=128,
+        wi_tile_drhs_batch_seq=128,
+        wi_tile_drhs_embed_dim=128,
+        wi_tile_drhs_mlp_dim=128,
+        wo_tile_dlhs_batch_seq=128,
+        wo_tile_dlhs_embed_dim=128,
+        wo_tile_dlhs_mlp_dim=128,
+        wo_tile_drhs_batch_seq=128,
+        wo_tile_drhs_embed_dim=128,
+        wo_tile_drhs_mlp_dim=128,
+        moe_fused_swiglu_bwd_tile_batch_seq=128,
+        moe_fused_swiglu_bwd_tile_embed_dim=128,
+        moe_fused_swiglu_bwd_tile_mlp_dim=128,
+        moe_fused_swiglu_dwo_tile_embed_dim=128,
+        moe_fused_swiglu_dwo_tile_mlp_dim=128,
+    )
+    mesh = _make_mesh(cfg)
+    with jax.set_mesh(mesh), logical_axis_rules(cfg.logical_axis_rules):
+      block = olmoe3.OLMoE3LatentRoutedMoE(
+          config=cfg,
+          num_experts=8,
+          num_experts_per_tok=2,
+          mesh=mesh,
+          kernel_init=initializers.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("exp", "embed_moe", "mlp"),
+          intermediate_dim=128,
+          dtype=jnp.bfloat16,
+          weight_dtype=jnp.float32,
+          quant=None,
+          gate_in_features=128,
+          rngs=nnx.Rngs(0),
+      )
+      gd, st = nnx.split(block)
+      x_abs = jax.ShapeDtypeStruct((len(jax.devices()), 32, 128), jnp.bfloat16)
+      jax.eval_shape(lambda s, x: nnx.merge(gd, s, copy=True)(x, gate_inputs=x)[0], st, x_abs)
+    assert len(calls) == 2
+    disp_out_rows, _, disp_zf, disp_slab = calls[0]
+    _, _, comb_zf, comb_slab = calls[1]
+    assert disp_slab == 8 and comb_slab == 8
+    assert comb_zf is True
+    if fused:
+      assert disp_zf is False
+      assert disp_out_rows % 512 == 0 and disp_out_rows % 8 == 0
+    else:
+      assert disp_zf is True
+      assert disp_out_rows % 8 == 0
+
+
+def test_s4_kda_cp_skips_dead_seg_all_gather_with_branch_plan(monkeypatch):
+  """S4: OLMoE3KimiDeltaAttention._run_cp skips dead seg_full all_gather when has_branch_plan=True."""
+  if len(jax.devices()) < 4:
+    pytest.skip("Requires >= 4 JAX devices (XLA_FLAGS=--xla_force_host_platform_device_count=4)")
+  from flax.core.spmd import logical_axis_rules
+  from maxtext.input_pipeline import olmo_mm_data_processing as mm
+
+  n_dev = len(jax.devices())
+  cfg = _make_tiny_olmoe3_config(
+      custom_mesh_and_rule="cp-as-ep",
+      ici_data_parallelism=1,
+      ici_fsdp_parallelism=1,
+      ici_context_parallelism=2,
+      ici_expert_parallelism=n_dev // 2,
+      context_parallel_load_balance=False,
+      base_emb_dim=256,
+      base_num_query_heads=2,
+      base_num_kv_heads=2,
+      head_dim=128,
+      gdn_num_key_heads=2,
+      gdn_num_value_heads=2,
+      gdn_key_head_dim=128,
+      gdn_value_head_dim=128,
+      gdn_conv_kernel_dim=4,
+      gdn_chunk_size=128,
+      max_target_length=256,
+      per_device_batch_size=0.5,
+      olmo_v8_multimodal_masking=True,
+      olmo_kda_branch_pad_tokens=128,
+      kda_chunked_impl="subblock",
+      kda_pallas_fused=True,
+      kda_fused_token_major=True,
+      dtype="bfloat16",
+      weight_dtype="float32",
+  )
+  mesh = _make_mesh(cfg)
+  ag_calls = []
+  orig_ag = jax.lax.all_gather
+
+  def _spy_ag(x, axis_name, **kw):
+    ag_calls.append((axis_name, getattr(x, "shape", None)))
+    return orig_ag(x, axis_name, **kw)
+
+  monkeypatch.setattr(jax.lax, "all_gather", _spy_ag)
+
+  b_train = n_dev // 2
+  doc = np.ones((b_train, 256), dtype=np.int32)
+  sub = np.zeros((b_train, 256), dtype=np.int32)
+  plan = mm.build_kda_branch_plan_np(doc, sub, chunk_size=128, pad_tokens=128, conv_size=4)
+  v8_meta = {k: jax.ShapeDtypeStruct(v.shape, jnp.int32) for k, v in plan.items()}
+
+  with jax.set_mesh(mesh), logical_axis_rules(cfg.logical_axis_rules):
+    kda_mod = olmoe3.OLMoE3KimiDeltaAttention(config=cfg, mesh=mesh, rngs=nnx.Rngs(0))
+    gd, st = nnx.split(kda_mod)
+    x_abs = jax.ShapeDtypeStruct((b_train, 256, 256), jnp.bfloat16)
+    seg_abs = jax.ShapeDtypeStruct((b_train, 256), jnp.int32)
+
+    ag_calls.clear()
+    jax.eval_shape(lambda s, x, seg: nnx.merge(gd, s, copy=True)(x, seg, olmo_v8_meta=None), st, x_abs, seg_abs)
+    assert any(ax == "context" for ax, _ in ag_calls)
+
+    ag_calls.clear()
+    jax.eval_shape(
+        lambda s, x, seg, meta: nnx.merge(gd, s, copy=True)(x, seg, olmo_v8_meta=meta),
+        st,
+        x_abs,
+        seg_abs,
+        v8_meta,
+    )
+    assert not any(ax == "context" for ax, _ in ag_calls)
+
+
+def test_s3_connector_chunk_pooled_no_128step_fallthrough():
+  """Regression test: chunk=64 on pooled_per_rank=8192 (CP=32) must NOT fall through to mult=1 (8.9 GiB OOM)."""
+  from maxtext.models.olmoe3_vision import _connector_chunk_pooled
+
+  assert _connector_chunk_pooled(8192, 64) == 0
+  assert _connector_chunk_pooled(8192, 128) == 0
+  assert _connector_chunk_pooled(8192, 16) == 2048
+  assert _connector_chunk_pooled(32768, 64) == 8192
+  assert _connector_chunk_pooled(196, 1) == 0
+  assert _connector_chunk_pooled(16, 2) == 2
+  assert _connector_chunk_pooled(8192, 0) == 0

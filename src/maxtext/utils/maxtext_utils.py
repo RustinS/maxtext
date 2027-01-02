@@ -16,6 +16,7 @@
 """Utils that are only interesting to MaxText."""
 
 import functools
+import math
 import os
 from typing import Sequence
 
@@ -138,10 +139,71 @@ def get_reorder_callable(cp_size, shard_mode, reorder_strategy=ReorderStrategy.D
   )
 
 
-def get_shaped_batch(config, batch_sharding=None, is_eval=False):
+def _input_batch_sharding_divisor(batch_sharding, mesh=None) -> int | None:
+  """Returns the LCM of axis-0 sharding divisors across all NamedShardings in `batch_sharding`."""
+  leaves = jax.tree_util.tree_leaves(batch_sharding)
+  if not leaves:
+    return None
+  divisor = 1
+  saw_sharding = False
+  for leaf in leaves:
+    if not isinstance(leaf, NamedSharding):
+      continue
+    saw_sharding = True
+    s_mesh = leaf.mesh if leaf.mesh is not None else mesh
+    if s_mesh is None:
+      return None
+    if len(leaf.spec) < 1 or leaf.spec[0] is None:
+      continue
+    ax0 = leaf.spec[0]
+    if not isinstance(ax0, (str, tuple, list)):
+      return None
+    axes = (ax0,) if isinstance(ax0, str) else tuple(ax0)
+    dim_div = 1
+    for ax in axes:
+      if ax is None:
+        continue
+      if not isinstance(ax, str) or ax not in s_mesh.shape:
+        return None
+      dim_div *= int(s_mesh.shape[ax])
+    divisor = math.lcm(divisor, dim_div)
+  return divisor if saw_sharding else None
+
+
+def should_preslice_train_batch(config, mesh=None, batch_sharding=None) -> bool:
+  """Whether DataLoader and AOT train compilation pre-slice batches to `[:global_batch_size_to_train_on]`.
+
+  When `per_device_batch_size < 1`, the multihost loader builds `global_batch_size_to_load` rows
+  (e.g., 3072 on v4-6144) and `loss_fn` only trains on the first `global_batch_size_to_train_on`
+  rows (e.g., 96). Pre-slicing during DataLoader sharding recovers ~3.6 GiB/chip of HBM without
+  changing math, provided every input array's leading axis remains evenly divisible by its
+  axis-0 sharding spec in `data_sharding`.
+  """
+  b_train = getattr(config, "global_batch_size_to_train_on", None)
+  b_load = getattr(config, "global_batch_size_to_load", None)
+  if not b_train or not b_load or int(b_train) <= 0 or int(b_train) >= int(b_load):
+    return False
+  if getattr(config, "enable_diloco", False) or getattr(config, "enable_rampup_batch_size", False):
+    return False
+  if batch_sharding is None:
+    if mesh is None:
+      return False
+    batch_sharding = sharding.get_input_data_sharding(config, mesh)
+  batch_divisor = _input_batch_sharding_divisor(batch_sharding, mesh=mesh)
+  if batch_divisor is None or batch_divisor <= 0:
+    return False
+  return int(b_train) % batch_divisor == 0
+
+
+def get_shaped_batch(config, batch_sharding=None, is_eval=False, mesh=None):
   """Return the shape of the batch - this is what eval_shape would return for the
   output of create_data_iterator, but eval_shape doesn't work, see b/306901078."""
-  global_batch_size = config.global_batch_size_to_load_eval if is_eval else config.global_batch_size_to_load
+  if is_eval:
+    global_batch_size = config.global_batch_size_to_load_eval
+  elif should_preslice_train_batch(config, mesh=mesh, batch_sharding=batch_sharding):
+    global_batch_size = config.global_batch_size_to_train_on
+  else:
+    global_batch_size = config.global_batch_size_to_load
   if config.enable_diloco:
     batch_shape = (
         config.num_diloco_replicas,
@@ -188,7 +250,7 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
       t_kda = seq_len_kda + kda_pad
       n_kda = t_kda // kda_chunk
       conv_lags = max(int(getattr(config, "gdn_conv_kernel_dim", 4)) - 1, 1)
-      max_jumps = 2048
+      max_jumps = 4096
       shaped_batch["kda_conv_prev_idx"] = jax.ShapeDtypeStruct(
           batch_shape[:-1] + (seq_len_kda, conv_lags), jnp.int32, sharding=_sh("kda_conv_prev_idx")
       )

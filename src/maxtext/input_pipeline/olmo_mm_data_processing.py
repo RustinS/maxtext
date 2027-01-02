@@ -517,7 +517,7 @@ _V8_MASKING_KEYS = (
     "emo_segment_ids",
     "emo_branch_prefix_end",
 )
-_KDA_MAX_CONV_JUMPS = 2048
+_KDA_MAX_CONV_JUMPS = 4096
 _KDA_BRANCH_KEYS = (
     "kda_conv_prev_idx",
     "kda_conv_linear_mask",
@@ -703,7 +703,7 @@ def build_kda_branch_plan_np(
     - ``kda_scatter_idx``: ``int32[B, T]`` mapping each original token back to its slot in ``[0, T_kda)``.
     - ``kda_resets``: ``int32[B, T_kda]`` ``0/1`` KDA state resets.
     - ``kda_branch_ops``: ``int32[B, T_kda // chunk_size]`` per-chunk bitmask (``1`` = load saved prefix state,
-      ``2`` = save post-chunk prefix state).
+      ``2`` = save post-chunk prefix state, ``4`` = skip strictly trailing empty chunk).
   """
   bsz, seq_len = doc_ids.shape
   c = int(chunk_size)
@@ -741,6 +741,7 @@ def build_kda_branch_plan_np(
       conv_prev_idx[row_idx, start:end, tap] = idx
 
   cursors = [0] * bsz
+  last_orig_end = [0] * bsz
   for b, root_start, root_end, branches in _iter_validated_examples_np(
       subsegment_ids, doc_ids, attend_all_subsegment_id=attend_all_subsegment_id
   ):
@@ -750,6 +751,8 @@ def build_kda_branch_plan_np(
         continue
       _fill_conv_run(b, root_start, root_end)
       cur = cursors[b]
+      if cur % c != 0 and root_start != last_orig_end[b]:
+        cur = ((cur + c - 1) // c) * c
       if cur + length > t_kda:
         raise ValueError(
             f"Branched KDA layout overflowed T_kda={t_kda} (seq_len={seq_len} + pad={pad_t}) on row {b}. "
@@ -759,6 +762,7 @@ def build_kda_branch_plan_np(
       gather_idx[b, cur : cur + length] = np.arange(root_start, root_end, dtype=np.int32)
       scatter_idx[b, root_start:root_end] = np.arange(cur, cur + length, dtype=np.int32)
       cursors[b] = cur + length
+      last_orig_end[b] = root_end
       continue
 
     has_prefix = root_end > root_start
@@ -769,6 +773,8 @@ def build_kda_branch_plan_np(
           continue
         _fill_conv_run(b, b_start, b_end)
         cur = cursors[b]
+        if cur % c != 0 and b_start != last_orig_end[b]:
+          cur = ((cur + c - 1) // c) * c
         if cur + b_len > t_kda:
           raise ValueError(
               f"Branched KDA layout overflowed T_kda={t_kda} (seq_len={seq_len} + pad={pad_t}) on row {b}. "
@@ -778,13 +784,19 @@ def build_kda_branch_plan_np(
         gather_idx[b, cur : cur + b_len] = np.arange(b_start, b_end, dtype=np.int32)
         scatter_idx[b, b_start:b_end] = np.arange(cur, cur + b_len, dtype=np.int32)
         cursors[b] = cur + b_len
+        last_orig_end[b] = b_end
       continue
 
     # Prefixed multi-branch example: pad prefix tail to chunk boundary with zero sentinels so S_{p_end}
     # sits cleanly at chunk end (`save_after`), then start each sibling branch on a chunk boundary (`load_saved`).
+    # Drop the trailing chunk-alignment pad on the last non-empty sibling branch: when the next example is
+    # contiguous in original tokens, `resets[b, cur] = 1` resets KDA state mid-chunk natively while preserving
+    # the `branch_gather` contiguous-chunk invariant and original-sequence `kda_conv_*` coordinates.
     p_len = root_end - root_start
     _fill_conv_run(b, root_start, root_end)
     cur = cursors[b]
+    if cur % c != 0 and root_start != last_orig_end[b]:
+      cur = ((cur + c - 1) // c) * c
     p_end_cur = cur + p_len
     p_chunk_end = ((p_end_cur + c - 1) // c) * c
     if p_chunk_end > t_kda:
@@ -798,11 +810,12 @@ def build_kda_branch_plan_np(
     p_chunk_idx = (p_chunk_end // c) - 1
     branch_ops[b, p_chunk_idx] |= 2
     cur = p_chunk_end
+    last_orig_end[b] = root_end
 
-    for b_start, b_end in branches:
+    non_empty_branches = [(b_start, b_end) for b_start, b_end in branches if b_end > b_start]
+    last_branch_idx = len(non_empty_branches) - 1
+    for bi, (b_start, b_end) in enumerate(non_empty_branches):
       b_len = b_end - b_start
-      if b_len <= 0:
-        continue
       _fill_conv_run(b, b_start, b_end, prefix_start=root_start, prefix_end=root_end)
       b_end_cur = cur + b_len
       b_chunk_end = ((b_end_cur + c - 1) // c) * c
@@ -815,12 +828,17 @@ def build_kda_branch_plan_np(
       branch_ops[b, b_chunk_idx] |= 1
       gather_idx[b, cur:b_end_cur] = np.arange(b_start, b_end, dtype=np.int32)
       scatter_idx[b, b_start:b_end] = np.arange(cur, b_end_cur, dtype=np.int32)
-      cur = b_chunk_end
+      cur = b_end_cur if bi == last_branch_idx else b_chunk_end
+      last_orig_end[b] = b_end
     cursors[b] = cur
 
   for b in range(bsz):
     if cursors[b] < t_kda:
       resets[b, cursors[b]] = 1
+    first_empty_chunk = (cursors[b] + c - 1) // c
+    if first_empty_chunk < n_kda:
+      trailing = branch_ops[b, first_empty_chunk:]
+      trailing[trailing == 0] |= 4
 
   # Build compact sparse conv representation (`kda_conv_linear_mask` + `[B, M]` branch-jump lists)
   # and chunk-DMA metadata (`kda_chunk_src_start`, `kda_chunk_valid_len`) for fast TPU execution.

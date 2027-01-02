@@ -1038,7 +1038,7 @@ def build_zero1_input_state_mesh_shardings(config, state_mesh_shardings, params_
   return input_state
 
 
-def reshard_train_state(state, state_mesh_shardings, enable_single_controller: bool):
+def reshard_train_state(state, state_mesh_shardings, enable_single_controller: bool, *, donate: bool = False):
   """Reshards a train state to `state_mesh_shardings`.
 
   Under a single controller (Pathways) or multi-host McJAX (`jax.process_count() > 1`),
@@ -1046,7 +1046,8 @@ def reshard_train_state(state, state_mesh_shardings, enable_single_controller: b
   or raises `ValueError: device_put's second argument must be a Device or a Sharding which
   represents addressable devices`. Resharding only leaves whose sharding actually differs via
   `jax.jit` works on both single-controller and multi-controller meshes while leaving already-placed
-  `pinned_host` optimizer moments untouched.
+  `pinned_host` optimizer moments untouched. When ``donate=True``, unique non-pinned-host changed
+  leaves are donated in-place to avoid pinning the Pre-Z1 state high-water mark in TPU HBM.
   """
   del enable_single_controller
   flat_state, treedef = jax.tree.flatten(state, is_leaf=lambda x: isinstance(x, (jax.Array, NamedSharding)))
@@ -1058,12 +1059,41 @@ def reshard_train_state(state, state_mesh_shardings, enable_single_controller: b
   ]
   if not changed_indices:
     return state
-  changed_arrays = [flat_state[i] for i in changed_indices]
-  changed_targets = [flat_shardings[i] for i in changed_indices]
-  resharded = jax.jit(lambda xs: xs, out_shardings=changed_targets)(changed_arrays)
   out_flat = list(flat_state)
-  for idx, arr in zip(changed_indices, resharded):
-    out_flat[idx] = arr
+  if donate:
+    changed_set = set(changed_indices)
+    unchanged_ids = {id(flat_state[i]) for i in range(len(flat_state)) if i not in changed_set}
+    seen_changed_ids: dict[int, int] = {}
+    for i in changed_indices:
+      oid = id(flat_state[i])
+      seen_changed_ids[oid] = seen_changed_ids.get(oid, 0) + 1
+    don_indices, keep_indices = [], []
+    for i in changed_indices:
+      arr = flat_state[i]
+      oid = id(arr)
+      mem_kind = getattr(arr.sharding, "memory_kind", None)
+      if oid not in unchanged_ids and seen_changed_ids[oid] == 1 and mem_kind != "pinned_host":
+        don_indices.append(i)
+      else:
+        keep_indices.append(i)
+    if don_indices:
+      don_arrays = [flat_state[i] for i in don_indices]
+      don_targets = [flat_shardings[i] for i in don_indices]
+      don_resharded = jax.jit(lambda xs: xs, out_shardings=don_targets, donate_argnums=0)(don_arrays)
+      for idx, arr in zip(don_indices, don_resharded):
+        out_flat[idx] = arr
+    if keep_indices:
+      keep_arrays = [flat_state[i] for i in keep_indices]
+      keep_targets = [flat_shardings[i] for i in keep_indices]
+      keep_resharded = jax.jit(lambda xs: xs, out_shardings=keep_targets)(keep_arrays)
+      for idx, arr in zip(keep_indices, keep_resharded):
+        out_flat[idx] = arr
+  else:
+    changed_arrays = [flat_state[i] for i in changed_indices]
+    changed_targets = [flat_shardings[i] for i in changed_indices]
+    resharded = jax.jit(lambda xs: xs, out_shardings=changed_targets)(changed_arrays)
+    for idx, arr in zip(changed_indices, resharded):
+      out_flat[idx] = arr
   return treedef.unflatten(out_flat)
 
 

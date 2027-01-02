@@ -16,7 +16,9 @@
 
 from maxtext.kernels.latent_moe.swiglu_gmm import gate_up_swiglu
 from maxtext.kernels.latent_moe.swiglu_gmm import latent_expert_ffn
+from maxtext.kernels.latent_moe.swiglu_gmm import latent_expert_ffn_bwd_with_dw
 from maxtext.kernels.latent_moe.swiglu_gmm import LatentFFNTiling
 from maxtext.kernels.latent_moe.swiglu_gmm import stacked_dlhs
 from maxtext.kernels.latent_moe.swiglu_gmm import stacked_tgmm
 from maxtext.kernels.latent_moe.swiglu_gmm import swiglu_bwd
+from maxtext.kernels.latent_moe.swiglu_gmm import swiglu_bwd_with_dw

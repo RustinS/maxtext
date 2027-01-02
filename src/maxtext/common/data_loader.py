@@ -19,6 +19,7 @@ import contextlib
 import jax
 from jax.experimental import checkify
 import jax.numpy as jnp
+from jax.sharding import AxisType, auto_axes
 from maxtext.common.goodput import (
     GoodputEvent,
     maybe_record_goodput,
@@ -26,6 +27,7 @@ from maxtext.common.goodput import (
 from maxtext.utils import diloco_sharding
 from maxtext.utils import elastic_utils
 from maxtext.utils import exceptions
+from maxtext.utils import maxtext_utils
 from maxtext.utils.sharding import get_input_data_sharding
 
 
@@ -50,6 +52,7 @@ def loader_exception_guard(config):
     else:
       raise exceptions.StopTraining(
           f"`next(self.data_iterator)` failed with {type(e)} exception: ({e}).",
+          exit_code=1,
       ) from e
 
 
@@ -60,6 +63,7 @@ class DataLoader:
 
   def __init__(self, config, mesh, data_iterator, goodput_recorder):
     self.config = config
+    self.mesh = mesh
     self.goodput_recorder = goodput_recorder
     if isinstance(data_iterator, list):
       self.data_iterator_list = data_iterator
@@ -69,6 +73,11 @@ class DataLoader:
       self.data_iterator = data_iterator
     self.last_batch = None
     self.input_data_shardings = get_input_data_sharding(config, mesh)
+    self._preslice_train_batch = maxtext_utils.should_preslice_train_batch(
+        config, mesh=mesh, batch_sharding=self.input_data_shardings
+    )
+    self._preslice_fn_cache = {}
+    self._explicit_mesh = bool(mesh is not None and any(t == AxisType.Explicit for t in getattr(mesh, "axis_types", ())))
 
   def update_data_iterator(self):
     """Update to the next data iterator in the list, if applicable."""
@@ -76,37 +85,93 @@ class DataLoader:
       self.data_iterator_index = (self.data_iterator_index + 1) % len(self.data_iterator_list)
       self.data_iterator = self.data_iterator_list[self.data_iterator_index]
 
-  def load_next_batch_pre_sharding(self):
-    """Loads the next batch w/o sharding. Can keep reusing the same batch for performance reasons."""
-    with maybe_record_goodput(self.goodput_recorder, GoodputEvent.DATA_LOADING):
-      if self.config.reuse_example_batch and self.last_batch:
-        example_batch = self.last_batch
-      else:
-        with loader_exception_guard(self.config):
-          example_batch = next(self.data_iterator)
-        self.update_data_iterator()
-      self.last_batch = example_batch
-      self.check_example_batch()
-    return self.last_batch
-
-  def load_next_batch(self, *args, **kwargs):
-    """Loads the next batch with sharding hint."""
-    example_batch = self.load_next_batch_pre_sharding()
-    if self.config.enable_diloco:
-      example_batch = diloco_sharding.reshape_first_axis_with_diloco(self.config.num_diloco_replicas, example_batch)
+  def _resolve_target_shardings(self, example_batch):
     target_shardings = self.input_data_shardings
     if isinstance(target_shardings, dict) and isinstance(example_batch, dict):
       if set(example_batch.keys()) != set(target_shardings.keys()):
         default_sharding = target_shardings["inputs"]
         target_shardings = {k: target_shardings.get(k, default_sharding) for k in example_batch}
-    return jax.device_put(example_batch, target_shardings)
+    return target_shardings
 
-  def check_example_batch(self):
+  def _get_preslice_fn(self, target_shardings):
+    if isinstance(target_shardings, dict):
+      cache_key = tuple((k, target_shardings[k]) for k in sorted(target_shardings))
+    else:
+      cache_key = target_shardings
+    fn = self._preslice_fn_cache.get(cache_key)
+    if fn is None:
+      b_train = int(self.config.global_batch_size_to_train_on)
+      b_load = int(self.config.global_batch_size_to_load)
+
+      def _slice_batch(b):
+        return jax.tree.map(
+            lambda v: v[:b_train] if hasattr(v, "ndim") and v.ndim >= 1 and v.shape[0] == b_load else v,
+            b,
+        )
+
+      if self._explicit_mesh:
+        fn = jax.jit(lambda b: auto_axes(_slice_batch, out_sharding=target_shardings)(b))
+      else:
+        fn = jax.jit(_slice_batch, out_shardings=target_shardings)
+      self._preslice_fn_cache[cache_key] = fn
+    return fn
+
+  def load_next_batch_pre_sharding(self, *, _cache_for_reuse: bool = True, _check_batch: bool = True):
+    """Loads the next batch w/o sharding. Can keep reusing the same batch for performance reasons."""
+    with maybe_record_goodput(self.goodput_recorder, GoodputEvent.DATA_LOADING):
+      if _cache_for_reuse and self.config.reuse_example_batch and self.last_batch is not None:
+        example_batch = self.last_batch
+      else:
+        with loader_exception_guard(self.config):
+          example_batch = next(self.data_iterator)
+        self.update_data_iterator()
+        if _cache_for_reuse and self.config.reuse_example_batch:
+          self.last_batch = example_batch
+      if _check_batch:
+        self.check_example_batch(example_batch)
+    return example_batch
+
+  def shard_batch(self, raw_batch):
+    """Shard (and pre-slice to `global_batch_size_to_train_on` when enabled) a loaded batch."""
+    target_shardings = self._resolve_target_shardings(raw_batch)
+    if self._preslice_train_batch:
+      preslice_fn = self._get_preslice_fn(target_shardings)
+      if self._explicit_mesh:
+        with jax.set_mesh(self.mesh):
+          return preslice_fn(raw_batch)
+      return preslice_fn(raw_batch)
+    if self.config.enable_diloco:
+      raw_batch = diloco_sharding.reshape_first_axis_with_diloco(self.config.num_diloco_replicas, raw_batch)
+      target_shardings = self._resolve_target_shardings(raw_batch)
+    return jax.device_put(raw_batch, target_shardings)
+
+  def load_next_batch(self, *args, **kwargs):
+    """Loads the next batch with sharding hint."""
+    if self._preslice_train_batch:
+      if self.config.reuse_example_batch and self.last_batch is not None:
+        self.check_example_batch(self.last_batch)
+        return self.last_batch
+      raw_batch = self.load_next_batch_pre_sharding(_cache_for_reuse=False, _check_batch=False)
+      batch = self.shard_batch(raw_batch)
+      del raw_batch
+      self.check_example_batch(batch)
+      if self.config.reuse_example_batch:
+        self.last_batch = batch
+      return batch
+    example_batch = self.load_next_batch_pre_sharding()
+    out = self.shard_batch(example_batch)
+    del example_batch
+    return out
+
+  def check_example_batch(self, example_batch=None):
     if self.config.max_checkify:
+      batch = self.last_batch if example_batch is None else example_batch
+      if batch is None:
+        return
       jittable_f = checkify.checkify(lambda x: checkify.check(jnp.any(x > -1), "Batch contains bad synthetic data!"))
       # Check if inputs in batch contains bad synthetic data.
       # pylint: disable=not-callable
-      err, _ = jax.jit(jittable_f)(self.last_batch["inputs"][: self.config.global_batch_size_to_train_on, :])
+      err, _ = jax.jit(jittable_f)(batch["inputs"][: self.config.global_batch_size_to_train_on, :])
       err.throw()
 
 

@@ -3570,6 +3570,11 @@ class RoutedMoE(nnx.Module):
             # Room for the most padding a shard can receive (row_align - 1 rows per source and local expert),
             # so the padded buffer keeps every row the unpadded one would.
             buffer_size += (row_align - 1) * self.config.num_experts
+          if self.config.moe_fused_swiglu_gmm and buffer_size is not None:
+            # Align to 512 rows (lcm with row_align) so swiglu_gmm skips its HBM jnp.pad copy in fwd+bwd.
+            align_mult = math.lcm(max(row_align, 1), 512)
+            buffer_size = -(-buffer_size // align_mult) * align_mult
+          elif row_align > 1:
             buffer_size = -(-buffer_size // row_align) * row_align
           if getattr(self.config, "moe_log_a2a_drops", False) and buffer_size is not None:
             _log_a2a_drops(all_shards_group_sizes, buffer_size, self._expert_parallelism_name, self.mesh)
@@ -3586,7 +3591,7 @@ class RoutedMoE(nnx.Module):
               buffer_size,
               x.shape[0],
               self._expert_parallelism_name,
-              True,
+              not self.config.moe_fused_swiglu_gmm,
               row_align,
           )
           selected_experts = _ids_from_group_sizes(group_sizes, buffer_size)
@@ -3895,8 +3900,8 @@ class RoutedMoE(nnx.Module):
           return layer_w0, layer_w1, w0, w1
         return layer_w0, layer_w1
 
-    def fused_swiglu_expert_ffn(x, w0, w1, wo, routing, route_metadata):
-      """Routed expert FFN with kernels/latent_moe: gate/up GMM + in-kernel SwiGLU, custom VJP."""
+    def _build_fused_swiglu_tiling():
+      """Validates moe_fused_swiglu_gmm constraints and returns `(LatentFFNTiling, interpret)`."""
       cfg = self.config
       unsupported = []
       if not cfg.megablox or cfg.use_tokamax_gmm:
@@ -3914,9 +3919,6 @@ class RoutedMoE(nnx.Module):
         unsupported.append("unclipped SwiGLU")
       if unsupported:
         raise ValueError(f"moe_fused_swiglu_gmm requires: {', '.join(unsupported)}.")
-      partial_gmm = get_gmm_for_local_experts(x, routing, route_metadata)
-      group_sizes = partial_gmm.keywords["group_sizes"]
-      group_offset = partial_gmm.keywords["group_offset"]
       tiling = latent_moe.LatentFFNTiling(
           gate_up=(fwd_tile("wi_tile_fwd_batch_seq"), fwd_tile("wi_tile_fwd_embed_dim"), fwd_tile("wi_tile_fwd_mlp_dim")),
           wo_fwd=(fwd_tile("wo_tile_fwd_batch_seq"), fwd_tile("wo_tile_fwd_mlp_dim"), fwd_tile("wo_tile_fwd_embed_dim")),
@@ -3933,6 +3935,19 @@ class RoutedMoE(nnx.Module):
               cfg.moe_fused_swiglu_dwo_tile_mlp_dim,
           ),
       )
+      mesh_platform = (
+          self.mesh.abstract_device.platform
+          if isinstance(self.mesh, jax.sharding.AbstractMesh)
+          else self.mesh.devices.flat[0].platform
+      )
+      return tiling, mesh_platform != "tpu"
+
+    def fused_swiglu_expert_ffn(x, w0, w1, wo, routing, route_metadata):
+      """Routed expert FFN with kernels/latent_moe: gate/up GMM + in-kernel SwiGLU, custom VJP."""
+      tiling, interpret = _build_fused_swiglu_tiling()
+      partial_gmm = get_gmm_for_local_experts(x, routing, route_metadata)
+      group_sizes = partial_gmm.keywords["group_sizes"]
+      group_offset = partial_gmm.keywords["group_offset"]
       return latent_moe.latent_expert_ffn(
           x.astype(self.dtype),
           w0.astype(self.dtype),
@@ -3941,7 +3956,7 @@ class RoutedMoE(nnx.Module):
           group_sizes,
           group_offset=group_offset,
           tiling=tiling,
-          interpret=self.mesh.devices.flat[0].platform != "tpu",
+          interpret=interpret,
       )
 
     def valid_token_count(x, routing, route_metadata):
@@ -4453,7 +4468,6 @@ class RoutedMoE(nnx.Module):
           group_sizes=routing.group_sizes,
           pad_rows=routing.pad_rows,
       )
-      output = adc.checkpoint_name(output, "moe_combine")
 
       return (
           output,
@@ -4545,8 +4559,48 @@ class RoutedMoE(nnx.Module):
         the 128 MiB CMEM runs ~3.5x slower, and at seq 8192 every MoE permute does.
         """
         num = self.config.moe_a2a_token_chunks
-        _, top_k_indices = self.get_topk(logits, pre_bias_logits, rngs, sharded_input_ids, None)
-        top_k_indices = adc.checkpoint_name(top_k_indices, "moe_routing")
+        use_fused_bwd_scan = (
+            self.config.moe_a2a_fused_bwd_scan
+            and self.config.moe_a2a_scan_chunks
+            and not self.config.moe_a2a_pipeline_chunks
+            and not force_dropless
+            and not self.config.log_required_ragged_buffer_factor
+            and not self.config.moe_log_max_load_ratio
+            and self.config.moe_dropless_fallback != "step"
+            and num > 1
+            and self.config.moe_a2a_expert_major
+            and self.config.moe_fused_swiglu_gmm
+            and self.config.moe_lean_routing
+            and not self.config.moe_use_direct_token_gather
+            and not self.config.use_ring_of_experts
+            and self.config.num_moe_emb_chunks == 0
+            and not self.config.mlp_bias
+            and self.config.decoder_block != ctypes.DecoderBlockType.LLAMA4
+            and self.get_expert_parallelism_size() > 1
+            and is_batch_sharded_by_expert
+            and self.get_tensor_parallelism_size() == 1
+            and not weight_gather
+            and not self.config.shard_exp_on_fsdp
+            and not self.config.use_2d_fsdp_sharding
+            and not self.config.quantization
+            and not self.config.moe_quantize_token_all_gather
+        )
+        if use_fused_bwd_scan:
+          top_k_weights, top_k_indices = self.get_topk(
+              logits,
+              pre_bias_logits,
+              rngs,
+              sharded_input_ids,
+              None,
+              per_expert_scale=per_expert_scale,
+          )
+          top_k_indices = jax.lax.stop_gradient(top_k_indices)
+          top_k_indices = adc.checkpoint_name(top_k_indices, "moe_routing")
+          top_k_weights = adc.checkpoint_name(top_k_weights, "moe_routing")
+        else:
+          top_k_weights = None
+          _, top_k_indices = self.get_topk(logits, pre_bias_logits, rngs, sharded_input_ids, None)
+          top_k_indices = adc.checkpoint_name(top_k_indices, "moe_routing")
         lb_loss = None
         if self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
           probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
@@ -4647,7 +4701,6 @@ class RoutedMoE(nnx.Module):
                 group_sizes=routing_c.group_sizes,
                 pad_rows=routing_c.pad_rows,
             )
-            out_c = adc.checkpoint_name(out_c, "moe_combine")
             return out_c, routing_c.bias_updates, routing_c.has_overflow, routing_c.required_rbf
 
           x_sorted_c, routing_c, meta_c = _dispatch_chunk(0, x[:, 0:chunk, :])
@@ -4693,6 +4746,310 @@ class RoutedMoE(nnx.Module):
           bias_updates_list.append(bu_last)
           has_overflows.append(ov_last)
           required_rbfs.append(req_last)
+        elif use_fused_bwd_scan:
+          if x.shape[1] % num != 0:
+            raise ValueError(
+                f"moe_a2a_scan_chunks requires local sequence length ({x.shape[1]}) "
+                f"to be divisible by moe_a2a_token_chunks ({num})."
+            )
+          tiling, interpret = _build_fused_swiglu_tiling()
+          batch_size, _, embed_dim = x.shape
+          num_ep = self.get_expert_parallelism_size()
+          local_expert_size = self.config.num_experts // num_ep
+          row_align = self.a2a_row_align(is_batch_sharded_by_expert)
+          orig_chunk_rows = batch_size * chunk * self.num_experts_per_tok
+          if row_align > 1:
+            in_rows = -(-(orig_chunk_rows + (row_align - 1) * self.config.num_experts) // row_align) * row_align
+          else:
+            in_rows = orig_chunk_rows
+          buffer_size = self.get_ragged_buffer_size(
+              orig_chunk_rows,
+              num_ep,
+              self.config.num_experts,
+              self.config.num_experts_per_tok,
+              self.get_ragged_buffer_factor(),
+          )
+          if row_align > 1:
+            buffer_size += (row_align - 1) * self.config.num_experts
+          align_mult = math.lcm(max(row_align, 1), 512)
+          buffer_size = -(-buffer_size // align_mult) * align_mult
+          matmul_precision = jax.lax.Precision(self.config.matmul_precision)
+          float32_weight_sum = self.config.float32_weight_sum
+          log_a2a_drops = bool(getattr(self.config, "moe_log_a2a_drops", False))
+          ep_axis = self._expert_parallelism_name
+          top_k = self.num_experts_per_tok
+          num_experts = self.config.num_experts
+          act_dtype = self.dtype
+
+          def _chunk_seq(arr):
+            return jnp.swapaxes(arr.reshape(batch_size, num, chunk, *arr.shape[2:]), 0, 1)
+
+          def _chunk_routing(top_k_c, shard_sizes_c):
+            flat_ids = jnp.ravel(top_k_c)
+            sorted_indices = jnp.argsort(flat_ids)
+            inverse = jnp.argsort(sorted_indices)
+            if row_align > 1:
+              counts_c = _count_ids(flat_ids, num_experts)
+              gather, valid, position, _ = _pad_expert_rows(flat_ids, sorted_indices, inverse, counts_c, row_align)
+              all_shards_gs = (shard_sizes_c + row_align - 1) // row_align * row_align
+            else:
+              gather, valid, position = sorted_indices, None, inverse
+              all_shards_gs = shard_sizes_c
+            expert_shard_id = jax.lax.axis_index(ep_axis)
+            *dispatch_params, group_sizes = RoutedMoE.get_expert_major_all_to_all_params(
+                all_shards_gs, expert_shard_id, local_expert_size, buffer_size, is_dispatch=True
+            )
+            combine_params = RoutedMoE.get_expert_major_all_to_all_params(
+                all_shards_gs, expert_shard_id, local_expert_size, buffer_size, is_dispatch=False
+            )[:4]
+            return gather, valid, position, tuple(dispatch_params), combine_params, group_sizes, all_shards_gs
+
+          @jax.custom_vjp
+          def _moe_a2a_scan_fused(x_ch, w_ch, top_k_ch, shard_sizes_ch, w0_in, w1_in, wo_in):
+            w0_d = w0_in.astype(act_dtype)
+            w1_d = w1_in.astype(act_dtype)
+            wo_d = wo_in.astype(act_dtype)
+
+            def _fwd_step(_, chunk_in):
+              x_c, w_c, top_k_c, shard_sizes_c = chunk_in
+              gather, valid, position, dispatch_params, combine_params, group_sizes, all_shards_gs = _chunk_routing(
+                  top_k_c, shard_sizes_c
+              )
+              if log_a2a_drops:
+                _log_a2a_drops(all_shards_gs, buffer_size, ep_axis, self.mesh)
+              x_2d = jnp.reshape(x_c, (batch_size * chunk, embed_dim))
+              x_pad = _masked_rows(x_2d[jax.lax.div(gather, top_k), ...], valid).astype(act_dtype)
+              x_e = _ragged_a2a(x_pad, dispatch_params, buffer_size, ep_axis, False, row_align, x_pad)
+              y_e = latent_moe.latent_expert_ffn(
+                  x_e,
+                  w0_d,
+                  w1_d,
+                  wo_d,
+                  group_sizes,
+                  group_offset=0,
+                  tiling=tiling,
+                  interpret=interpret,
+              )
+              y_pad = _ragged_a2a(y_e, combine_params, in_rows, ep_axis, True, row_align, y_e)
+              unsort_y = y_pad[position, ...]
+              reshaped_w = jnp.reshape(w_c, (-1, top_k))
+              reshaped_y = jnp.reshape(unsort_y, (reshaped_w.shape[0], top_k, -1))
+              if float32_weight_sum:
+                reshaped_y = reshaped_y.astype(jnp.float32)
+                reshaped_w = reshaped_w.astype(jnp.float32)
+              out_c = (
+                  jnp.einsum("BKE,BK -> BE", reshaped_y, reshaped_w, precision=matmul_precision)
+                  .reshape(batch_size, chunk, -1)
+                  .astype(act_dtype)
+              )
+              return None, out_c
+
+            _, outs_stacked = jax.lax.scan(_fwd_step, None, (x_ch, w_ch, top_k_ch, shard_sizes_ch))
+            return outs_stacked
+
+          def _moe_a2a_scan_fused_fwd(x_ch, w_ch, top_k_ch, shard_sizes_ch, w0_in, w1_in, wo_in):
+            outs_stacked = _moe_a2a_scan_fused(x_ch, w_ch, top_k_ch, shard_sizes_ch, w0_in, w1_in, wo_in)
+            # Only primal inputs are residuals: outer jax.checkpoint with moe_output=device
+            # 100% DCEs the forward scan from rematted_computation.
+            return outs_stacked, (x_ch, w_ch, top_k_ch, shard_sizes_ch, w0_in, w1_in, wo_in)
+
+          def _moe_a2a_scan_fused_bwd(res, d_out_ch):
+            x_ch, w_ch, top_k_ch, shard_sizes_ch, w0_in, w1_in, wo_in = res
+            w0_d = w0_in.astype(act_dtype)
+            w1_d = w1_in.astype(act_dtype)
+            wo_d = wo_in.astype(act_dtype)
+            pretransposed = (
+                (w0_d.swapaxes(1, 2), w1_d.swapaxes(1, 2), wo_d.swapaxes(1, 2))
+                if tiling.pretranspose_weights
+                else None
+            )
+
+            def _vma(arr):
+              return tuple(jax.typeof(arr).manual_axis_type.varying)
+
+            acc_vma = tuple(
+                dict.fromkeys((*_vma(x_ch), *_vma(w_ch), *_vma(d_out_ch), *_vma(w0_in), *_vma(w1_in), *_vma(wo_in)))
+            )
+
+            def _zeros_acc(shape):
+              z = jnp.zeros(shape, jnp.float32)
+              return jax.lax.pcast(z, acc_vma, to="varying") if acc_vma else z
+
+            init_carry = (_zeros_acc(w0_in.shape), _zeros_acc(w1_in.shape), _zeros_acc(wo_in.shape))
+
+            def _bwd_step(carry, chunk_in):
+              acc_dw0, acc_dw1, acc_dwo = carry
+              x_c, w_c, top_k_c, shard_sizes_c, d_out_c = chunk_in
+              gather, valid, position, dispatch_params, combine_params, group_sizes, _ = _chunk_routing(
+                  top_k_c, shard_sizes_c
+              )
+              x_2d = jnp.reshape(x_c, (batch_size * chunk, embed_dim))
+              d_out_2d = jnp.reshape(d_out_c, (batch_size * chunk, embed_dim))
+              w_flat = jnp.reshape(w_c, (orig_chunk_rows,)).astype(jnp.float32)
+              tok_gather = jax.lax.div(gather, top_k)
+              x_pad = _masked_rows(x_2d[tok_gather, ...], valid).astype(act_dtype)
+              d_out_pad = _masked_rows(d_out_2d[tok_gather, ...], valid).astype(act_dtype)
+              w_pad = w_flat[gather]
+              if valid is not None:
+                w_pad = jnp.where(valid, w_pad, jnp.zeros((), jnp.float32))
+
+              # Full-width REMAT dispatch x + BWD dispatch d_out + tiny 2D/1D scalar dispatch w.
+              x_e = _ragged_a2a(x_pad, dispatch_params, buffer_size, ep_axis, False, row_align, x_pad)
+              d_out_e = _ragged_a2a(d_out_pad, dispatch_params, buffer_size, ep_axis, False, row_align, d_out_pad)
+              w_e = _ragged_a2a(w_pad, dispatch_params, buffer_size, ep_axis, True, row_align, w_pad)
+
+              dx_e, d_w_e, dw0_c, dw1_c, dwo_c = latent_moe.latent_expert_ffn_bwd_with_dw(
+                  x_e,
+                  d_out_e,
+                  w_e,
+                  w0_d,
+                  w1_d,
+                  wo_d,
+                  group_sizes,
+                  group_offset=0,
+                  tiling=tiling,
+                  w_grad_dtype=jnp.float32,
+                  pretransposed=pretransposed,
+                  interpret=interpret,
+              )
+
+              # Full-width BWD combine dx + tiny 2D/1D scalar combine d_w (zero-filled for dropped tokens).
+              dx_pad = _ragged_a2a(dx_e, combine_params, in_rows, ep_axis, True, row_align, dx_e)
+              d_w_pad = _ragged_a2a(d_w_e, combine_params, in_rows, ep_axis, True, row_align, d_w_e)
+
+              dx_unsort = dx_pad[position, ...]
+              dx_c = jnp.sum(
+                  dx_unsort.astype(jnp.float32).reshape(batch_size, chunk, top_k, embed_dim), axis=2
+              ).astype(x_c.dtype)
+              dw_c = d_w_pad[position].reshape(w_c.shape).astype(w_c.dtype)
+              return (acc_dw0 + dw0_c, acc_dw1 + dw1_c, acc_dwo + dwo_c), (dx_c, dw_c)
+
+            (dw0, dw1, dwo), (dx_ch, dw_ch) = jax.lax.scan(
+                _bwd_step, init_carry, (x_ch, w_ch, top_k_ch, shard_sizes_ch, d_out_ch)
+            )
+
+            def _match_vma(grad_val, primal_val):
+              g_vma = _vma(grad_val)
+              p_vma = _vma(primal_val)
+              extra = tuple(ax for ax in g_vma if ax not in p_vma)
+              if extra:
+                grad_val = jax.lax.psum(grad_val, extra)
+              missing = tuple(ax for ax in p_vma if ax not in g_vma)
+              if missing:
+                grad_val = jax.lax.pcast(grad_val, missing, to="varying")
+              return grad_val
+
+            dx_ch = _match_vma(dx_ch, x_ch)
+            dw_ch = _match_vma(dw_ch, w_ch)
+            dw0 = _match_vma(dw0.astype(w0_in.dtype), w0_in)
+            dw1 = _match_vma(dw1.astype(w1_in.dtype), w1_in)
+            dwo = _match_vma(dwo.astype(wo_in.dtype), wo_in)
+            return dx_ch, dw_ch, None, None, dw0, dw1, dwo
+
+          _moe_a2a_scan_fused.defvjp(_moe_a2a_scan_fused_fwd, _moe_a2a_scan_fused_bwd)
+
+          outs_stacked = _moe_a2a_scan_fused(
+              _chunk_seq(x),
+              _chunk_seq(top_k_weights),
+              _chunk_seq(top_k_indices),
+              jnp.swapaxes(shard_sizes, 0, 1),
+              w0,
+              w1,
+              wo,
+          )
+          if self.should_update_load_balance():
+            bias_updates = finalize_bias_updates(
+                calculate_expert_counts(
+                    top_k_indices,
+                    num_experts,
+                    axis_names=bias_update_axis_names,
+                )
+            )
+          else:
+            bias_updates = None
+          out = jnp.swapaxes(outs_stacked, 0, 1).reshape(batch_size, num * chunk, *outs_stacked.shape[3:])
+          out = adc.checkpoint_name(out, "moe_output")
+          # Exact zero-collective overflow check from already-gathered shard_sizes [num_ep, num, E].
+          aligned_ss = (shard_sizes + row_align - 1) // row_align * row_align if row_align > 1 else shard_sizes
+          recv_per_shard = (
+              jnp.sum(aligned_ss, axis=0).reshape(num, num_ep, local_expert_size).sum(axis=-1)
+          )
+          has_overflow = jnp.any(recv_per_shard > buffer_size)
+          return (
+              out,
+              lb_loss,
+              bias_updates,
+              has_overflow,
+              None,
+              None,
+          )
+        elif self.config.moe_a2a_scan_chunks and not self.config.moe_a2a_pipeline_chunks and num > 1:
+          if x.shape[1] % num != 0:
+            raise ValueError(
+                f"moe_a2a_scan_chunks requires local sequence length ({x.shape[1]}) "
+                f"to be divisible by moe_a2a_token_chunks ({num})."
+            )
+          batch_size = x.shape[0]
+
+          def _chunk_seq(arr):
+            return jnp.swapaxes(arr.reshape(batch_size, num, chunk, *arr.shape[2:]), 0, 1)
+
+          scan_xs = (
+              _chunk_seq(x),
+              _chunk_seq(logits),
+              None if pre_bias_logits is None else _chunk_seq(pre_bias_logits),
+              _chunk_seq(top_k_indices),
+              None if shard_sizes is None else jnp.swapaxes(shard_sizes, 0, 1),
+          )
+
+          def _scan_chunk(_, chunk_inputs):
+            x_c, logits_c, pre_bias_c, top_k_c, shard_sizes_c = chunk_inputs
+            # Full-sequence get_topk already ran once above (consuming rngs), and every chunk
+            # passes forced_routed_experts=top_k_c, so rngs is unused inside _moe_body; passing
+            # None avoids closing over an nnx.Rngs inside jax.lax.scan (TraceContextError).
+            # jax.lax.scan emits an HLO while loop, serializing chunks without optimization_barrier
+            # so backward temporaries (e.g. swiglu_bwd) stay bounded to one chunk at a time.
+            out_c, _, bu_c, ov_c, req_c, _, _ = _moe_body(
+                x_c,
+                logits_c,
+                pre_bias_c,
+                w0,
+                w1,
+                wo,
+                w0_bias,
+                w1_bias,
+                wo_bias,
+                None,
+                None,
+                top_k_c,
+                force_dropless=force_dropless,
+                per_expert_scale=per_expert_scale,
+                shard_group_sizes=shard_sizes_c,
+            )
+            return None, (out_c, bu_c, jnp.asarray(ov_c, dtype=jnp.bool_), req_c)
+
+          _, (outs_stacked, bias_updates_stacked, has_overflows_stacked, required_rbfs_stacked) = jax.lax.scan(
+              _scan_chunk, None, scan_xs
+          )
+          if bias_updates_stacked is None:
+            bias_updates = None
+          elif defer_small_ars:
+            bias_updates = bias_updates_stacked
+          else:
+            bias_updates = finalize_bias_updates(
+                jnp.sum(bias_updates_stacked, axis=0, dtype=bias_updates_stacked.dtype)
+            )
+          required_rbf = None if required_rbfs_stacked is None else jnp.max(required_rbfs_stacked)
+          out = jnp.swapaxes(outs_stacked, 0, 1).reshape(batch_size, num * chunk, *outs_stacked.shape[3:])
+          out = adc.checkpoint_name(out, "moe_output")
+          return (
+              out,
+              lb_loss,
+              bias_updates,
+              jnp.any(has_overflows_stacked),
+              required_rbf,
+              None,
+          )
         else:
           _prev = None
           for c in range(num):
@@ -5028,6 +5385,7 @@ class RoutedMoE(nnx.Module):
       SEQ_SHARD_AXES.reset(seq_axes_token)
       LB_REDUCE_AXES.reset(lb_axes_token)
     output, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf = route_and_compute_outputs[:6]
+    output = adc.checkpoint_name(output, "moe_output")
     max_load_ratio = route_and_compute_outputs[6] if log_max_load_ratio else None
     if use_megatron_seq_aux_loss:
       # Global (batch, sequence) arrays: one loss per full sequence (not per token chunk), averaged

@@ -61,7 +61,7 @@ ROUTER_IMBALANCE_COMPUTED_KEY = "learning/router_imbalance_computed"
 
 
 def drop_uncomputed_router_imbalance(metrics):
-  """The metrics without ROUTER_IMBALANCE_COMPUTED_KEY, and without the load imbalance ones if it is 0."""
+  """The metrics without ROUTER_IMBALANCE_COMPUTED_KEY, and without interval-gated router metrics if it is 0."""
   scalar = (metrics or {}).get("scalar")
   if not scalar or ROUTER_IMBALANCE_COMPUTED_KEY not in scalar:
     return metrics
@@ -69,7 +69,15 @@ def drop_uncomputed_router_imbalance(metrics):
   kept = {
       k: v
       for k, v in scalar.items()
-      if k != ROUTER_IMBALANCE_COMPUTED_KEY and (computed or not k.endswith("load_imbalance"))
+      if k != ROUTER_IMBALANCE_COMPUTED_KEY
+      and (
+          computed
+          or not (
+              k.endswith("load_imbalance")
+              or k.startswith("loop/router_entropy_")
+              or k.startswith("loop/router_jaccard_")
+          )
+      )
   }
   return {**metrics, "scalar": kept}
 

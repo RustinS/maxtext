@@ -18,5 +18,6 @@
 class StopTraining(Exception):
   """Custom exception to halt a training process."""
 
-  def __init__(self, reason):
+  def __init__(self, reason, exit_code: int = 0):
     super().__init__(reason)
+    self.exit_code = int(exit_code)

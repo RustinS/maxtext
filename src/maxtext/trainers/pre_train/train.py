@@ -25,6 +25,7 @@ import functools
 import gc
 import math
 import os
+import sys
 import time
 
 from absl import app
@@ -291,13 +292,15 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       if data[mask_name].shape != target_shape:
         raise ValueError(f"{mask_name} must match targets shape; got {data[mask_name].shape} and {target_shape}")
 
-  # decimate proportion of data when per_device_batch_size<1
+  # decimate proportion of data when per_device_batch_size<1 (safe no-op when pre-sliced in DataLoader)
   if is_train:
     for k, v in data.items():
-      data[k] = v[: config.micro_batch_size_to_train_on, :]
+      if hasattr(v, "shape") and v.ndim >= 1 and v.shape[0] > config.micro_batch_size_to_train_on:
+        data[k] = v[: config.micro_batch_size_to_train_on]
   else:
     for k, v in data.items():
-      data[k] = v[: config.micro_batch_size_to_eval_on, :]
+      if hasattr(v, "shape") and v.ndim >= 1 and v.shape[0] > config.micro_batch_size_to_eval_on:
+        data[k] = v[: config.micro_batch_size_to_eval_on]
   if lineage_adapter.is_native(config):
     return lineage_adapter.loss_and_aux(model, config, data, is_train=is_train)
   # Only forward the kwarg when router replay is actually in use, so models
@@ -1143,8 +1146,6 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     extra_metrics["learning/router_z_loss_unscaled"] = total_rz / _OLMOE3_ROUTER_Z_LOSS_WEIGHT
     extra_metrics["learning/load_imbalance"] = max_imb
     extra_metrics["learning/global_load_imbalance"] = total_gimb
-    if router_imbalance_on is not None:  # the logger drops the imbalance metrics on steps that didn't compute them
-      extra_metrics[metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY] = router_imbalance_on.astype(jnp.float32)
     for i in range(router_metrics.shape[0]):
       # Named by the layer's global index: the MoE layers follow the first_num_dense_layers dense ones.
       block = f"learning/block_{i + config.first_num_dense_layers:02d}"
@@ -1161,6 +1162,9 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
         extra_metrics[f"{block}/emo_pool_kept_mismatch"] = emo_probe[i, -2]
         extra_metrics[f"{block}/emo_pool_fingerprint"] = emo_probe[i, -1]
   loop_diag = aux.get("loop_diagnostics")
+  if router_imbalance_on is not None and (router_metrics is not None or loop_diag is not None):
+    # Emit whenever router imbalance OR gated loop router metrics exist (including load_balance_loss_weight == 0.0).
+    extra_metrics[metric_logger.ROUTER_IMBALANCE_COMPUTED_KEY] = router_imbalance_on.astype(jnp.float32)
   if loop_diag is not None:
     extra_metrics["loop/h_rms_entry"] = loop_diag["h_rms_entry"]
     for r_idx in range(int(loop_diag["h_rms_r"].shape[0])):
@@ -1183,7 +1187,17 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       extra_metrics[f"loop/tanh_gamma_r{r_num}_rms"] = loop_diag["tanh_gamma_rms"][e_idx]
       extra_metrics[f"loop/gamma_r{r_num}_neg_frac"] = loop_diag["gamma_neg_frac"][e_idx]
       extra_metrics[f"loop/beta_anchor_r{r_num}_rms"] = loop_diag["beta_anchor_rms"][e_idx]
-    for k in ("gamma_1_2_rel_diff", "cos_delta_r1_r2", "router_jaccard_r0_r1", "router_jaccard_r0_r2", "router_jaccard_r1_r2"):
+    for k in (
+        "gamma_1_2_rel_diff",
+        "cos_delta_r1_r2",
+        "router_jaccard_r0_r1",
+        "router_jaccard_r0_r2",
+        "router_jaccard_r1_r2",
+        "delta_norm_min",
+        "delta_dt_bias_rms",
+        "delta_dt_bias_absmax",
+        "norm_h_scale_min",
+    ):
       if k in loop_diag:
         extra_metrics[f"loop/{k}"] = loop_diag[k]
     if aux.get("loop_exit_xent_sums") is not None:
@@ -1801,6 +1815,8 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
     jit_model = model
   else:
     jit_model, state = nnx.split(state)
+    # Release dead Pre-Z1 nnx.Module reference so reshard_train_state(donate=True) frees Pre-Z1 HBM.
+    model = None
     if config.moe_dropless_fallback == "step":
       jit_model_dropless = build_dropless_graphdef(config, jit_model, state)
       jit_model_first_phase = build_first_phase_graphdef(config, jit_model, state)
@@ -1892,8 +1908,12 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
     data_sharding = sharding.get_input_data_sharding(config, mesh)
     shaped_batch = maxtext_utils.get_shaped_batch(config, batch_sharding=data_sharding)
     if config.shard_optimizer_over_data:
-      # NNX: reshard state so params match the data-sharded in_shardings (Zero-1 layout)
-      state = sharding.reshard_train_state(state, state_mesh_shardings, config.enable_single_controller)
+      # NNX: reshard state so params match the data-sharded in_shardings (Zero-1 layout),
+      # donating unique Pre-Z1 arrays in-place to avoid pinning HBM fragmentation before compile.
+      state = sharding.reshard_train_state(
+          state, state_mesh_shardings, config.enable_single_controller, donate=not config.enable_diloco
+      )
+      gc.collect()
     if config.enable_diloco:
       # The DiLoCo train step takes (state, batch, rng), like the inner NNX step.
       lower_args = (state, shaped_batch, init_rng)
@@ -2023,7 +2043,14 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
       # Same shardings as the loop's batches: the loader's device_put sharding for train, the eval rules for eval.
       train_batch_sharding = getattr(data_loader, "input_data_shardings", None) or data_sharding
       train_shaped = {
-          k: jax.ShapeDtypeStruct(v.shape, v.dtype, sharding=train_batch_sharding) for k, v in shaped_batch.items()
+          k: jax.ShapeDtypeStruct(
+              v.shape,
+              v.dtype,
+              sharding=train_batch_sharding.get(k, train_batch_sharding["inputs"])
+              if isinstance(train_batch_sharding, dict)
+              else train_batch_sharding,
+          )
+          for k, v in shaped_batch.items()
       }
       warmup_train_batch = make_synthetic_batch(config, train_shaped, seed=0) if precompiled_train else None
       warmup_eval_batch = make_synthetic_batch(config, shaped_eval_batch, seed=1) if precompiled_eval else None
@@ -2049,6 +2076,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
       warmup_fn = _run_warmup
 
   _job_completed_gracefully = False
+  _stop_exit_code = 0
   te_moe_overflow_window = []
   try:
     train_utils.prepare_before_run_start(
@@ -2126,7 +2154,8 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   except exceptions.StopTraining as e:
     prof.deactivate()
     max_logging.log(f"Training stopped: {str(e)}")
-    _job_completed_gracefully = True
+    _stop_exit_code = int(getattr(e, "exit_code", 0))
+    _job_completed_gracefully = _stop_exit_code == 0
   finally:
     # Flush before run_stop: the last buffered step still owes a tracked_stats event, and the
     # reference log ends at run_stop. Not enforced by the 6.0 compliance checker.
@@ -2138,6 +2167,9 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
       # logged RUN_STOP with status "success" from eval_stop.
       mllog_utils.run_stop(status="aborted", current_epoch_num=samples_count, step=python_vars["step"])
     train_utils.maybe_cleanup_dcn_throttling(config)
+
+  if _stop_exit_code != 0:
+    sys.exit(_stop_exit_code)
 
   return state
 

@@ -80,6 +80,8 @@ def chunk_kda(
     segment_ids: optional `[B, T]` int packing ids; the state resets wherever the id changes. Exclusive with
       `resets`.
     resets: optional `[B, T]` bool, True at document starts (precomputed `segment_resets`).
+    branch_ops: optional `[B, N]` int32 per-chunk bitmask (`1` = load saved prefix state, `2` = save
+      post-chunk prefix state, `4` = skip strictly trailing empty chunk).
     chunk_size: tokens per chunk C (128 or 64; T is zero-padded to a multiple of it).
     state_dtype: `jnp.float32` keeps the carried state and the q/k/v operands in f32 between chunks (strict);
       `jnp.bfloat16` rounds the state to bf16 at every chunk boundary and takes bf16 q/k/v.
@@ -148,15 +150,21 @@ def chunk_kda(
   )
 
   seg = jnp.cumsum(resets.reshape(batch, n, c).astype(jnp.int32), axis=-1)  # [B, N, C]
+  seg_row = seg[:, :, None, :]  # [B, N, 1, C] (lane-aligned; avoids 128x T(8,128) HBM padding on minor-1)
   any_reset = seg[..., -1] > 0  # [B, N]
-  beta_c = beta.reshape(batch, n, c, heads).transpose(0, 3, 1, 2).astype(f32)[..., None]  # [B, H, N, C, 1]
+  if branch_ops is not None:
+    any_reset = any_reset | (jnp.bitwise_and(branch_ops, jnp.int32(4)) != 0)
+  beta_row = beta.reshape(batch, n, c, heads).transpose(0, 3, 1, 2).astype(f32)[:, :, :, None, :]  # [B, H, N, 1, C]
   flat = lambda t: t.reshape(batch * heads, *t.shape[2:])
   q, k, v = (t.astype(compute_dtype) for t in (q, k, v))
 
   if layout == "token_major":
     log_decay = log_decay.astype(f32)
     g_last = log_decay.reshape(batch, n, c, heads, dk).sum(axis=2).transpose(0, 2, 1, 3)  # [B, H, N, dk]
-    decay = jnp.where(any_reset[:, None, :, None], 0.0, jnp.exp(g_last))
+    reset_mask = any_reset[:, None, :, None]
+    # Double-where keeps VJP of exp(g_last) finite (0.0) even if skipped/reset chunks carry non-finite log_decay.
+    decay = jnp.where(reset_mask, 0.0, jnp.exp(jnp.where(reset_mask, 0.0, g_last)))
+    dl_row = flat(decay)[:, :, None, :]  # [BH, N, 1, dk] (lane-aligned)
     tok = lambda t: t.reshape(batch, t_pad, -1)
     if branch_ops is not None:
       out = fused.kda_fused_token_major_branched(
@@ -164,10 +172,10 @@ def chunk_kda(
           tok(k),
           tok(v),
           tok(log_decay),
-          flat(beta_c),
-          seg[..., None],
-          seg[:, :, None, :],
-          flat(decay)[..., None],
+          flat(beta_row),
+          seg_row,
+          seg_row,
+          dl_row,
           branch_ops,
           heads,
           **common,
@@ -178,10 +186,10 @@ def chunk_kda(
           tok(k),
           tok(v),
           tok(log_decay),
-          flat(beta_c),
-          seg[..., None],
-          seg[:, :, None, :],
-          flat(decay)[..., None],
+          flat(beta_row),
+          seg_row,
+          seg_row,
+          dl_row,
           heads,
           **common,
       )
@@ -191,17 +199,19 @@ def chunk_kda(
     # Cumulative decay as a lower-triangular matmul: jnp.cumsum lowers to an O(C^2) reduce_window on TPU.
     tri_ones = jnp.tril(jnp.ones((c, c), f32))
     g = jnp.einsum("ij,...jd->...id", tri_ones, to_chunks(log_decay).astype(f32), precision=jax.lax.Precision.HIGHEST)
-    decay = jnp.where(any_reset[:, None, :, None], 0.0, jnp.exp(g[..., -1, :]))
+    reset_mask = any_reset[:, None, :, None]
+    decay = jnp.where(reset_mask, 0.0, jnp.exp(jnp.where(reset_mask, 0.0, g[..., -1, :])))
+    dl_row = flat(decay)[:, :, None, :]  # [BH, N, 1, dk] (lane-aligned)
     if branch_ops is not None:
       out = fused.kda_fused_branched(
           flat(to_chunks(q)),
           flat(to_chunks(k)),
           flat(to_chunks(v)),
           flat(g),
-          flat(beta_c),
-          seg[..., None],
-          seg[:, :, None, :],
-          flat(decay)[..., None],
+          flat(beta_row),
+          seg_row,
+          seg_row,
+          dl_row,
           branch_ops,
           heads,
           **common,
@@ -212,10 +222,10 @@ def chunk_kda(
           flat(to_chunks(k)),
           flat(to_chunks(v)),
           flat(g),
-          flat(beta_c),
-          seg[..., None],
-          seg[:, :, None, :],
-          flat(decay)[..., None],
+          flat(beta_row),
+          seg_row,
+          seg_row,
+          dl_row,
           heads,
           **common,
       )

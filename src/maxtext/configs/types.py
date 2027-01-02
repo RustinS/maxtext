@@ -1353,6 +1353,32 @@ class MoEGeneral(BaseModel):
           " most 2 chunks."
       ),
   )
+  moe_a2a_scan_chunks: bool = Field(
+      False,
+      description=(
+          "When True with moe_a2a_token_chunks>1 and moe_a2a_pipeline_chunks=False,"
+          " iterate over token chunks in _route_once_dispatch_in_chunks with"
+          " jax.lax.scan instead of unrolling in Python. Emits an HLO while loop"
+          " so backward temporaries (such as swiglu_bwd [2, M, F] and [M, F]"
+          " outputs) stay bounded to one chunk at a time rather than all chunks"
+          " live simultaneously, and shrinks MoE HLO by ~num_chunks. Custom"
+          " jax.checkpoint policies (save_and_offload_only_these_names) pierce"
+          " the scan and honor per-chunk checkpoint_name tags (moe_routing,"
+          " moe_x_sorted, moe_combine, mlpwo)."
+      ),
+  )
+  moe_a2a_fused_bwd_scan: bool = Field(
+      False,
+      description=(
+          "When True with moe_a2a_scan_chunks=True, moe_a2a_expert_major=True,"
+          " moe_fused_swiglu_gmm=True, and EP>1, wrap the chunked MoE scan in a"
+          " custom_vjp whose backward runs one fused lax.scan computing d_w_e in"
+          " VMEM via swiglu_bwd_with_dw and fused lhs_row_scale dwo TGMM. Paired"
+          " with moe_output=device, outer jax.checkpoint DCEs the entire forward"
+          " scan from remat (eliminating REMAT combine, gate_up_swiglu, wo_fwd,"
+          " unpermute, and scan-tape DUS/DS)."
+      ),
+  )
   moe_log_max_load_ratio: bool = Field(
       False,
       description=(
@@ -2777,8 +2803,16 @@ class RematAndOffload(BaseModel):
   moe_combine: RematLocation = Field(
       RematLocation.REMAT,
       description=(
-          "Remat policy for the expert-parallel MoE combine output (after the return all-to-all) and the"
-          " unpermuted layer output. Saving them skips the wo GMM and the combine all-to-all in the bwd."
+          "Remat policy for the pre-unpermute expert-parallel MoE combine output (after the return all-to-all)."
+          " Saving it skips the wo GMM and the combine all-to-all in the bwd."
+      ),
+  )
+  moe_output: RematLocation = Field(
+      RematLocation.REMAT,
+      description=(
+          "Remat policy for the final post-unpermute routed MoE output [B, T, D] (outside the chunk scan)."
+          " Separate from moe_combine so saving moe_output=device keeps only the [B, T, D] output without"
+          " saving the K-expanded pre-unpermute combine buffer."
       ),
   )
   kda_wy: RematLocation = Field(
@@ -6103,6 +6137,7 @@ class MaxTextConfig(
           "moe_dispatch",
           "moe_x_sorted",
           "moe_combine",
+          "moe_output",
           "kda_wy",
           "kda_fused",
           "gathered_weights",
@@ -7799,6 +7834,7 @@ class RLConfig(
           "moe_dispatch",
           "moe_x_sorted",
           "moe_combine",
+          "moe_output",
           "kda_wy",
           "kda_fused",
           "gathered_weights",

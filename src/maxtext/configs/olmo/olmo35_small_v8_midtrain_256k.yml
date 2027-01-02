@@ -214,3 +214,4 @@ gradient_clipping_threshold: 1.0
 skip_step_on_spikes: true
 olmo_skip_nonfinite_only: true
 abort_on_nan_loss: false
+abort_on_inf_loss: false

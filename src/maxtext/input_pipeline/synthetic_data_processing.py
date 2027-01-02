@@ -273,7 +273,7 @@ class PlaceHolderDataIterator:
           t_kda = seq_len + kda_pad
           n_kda = t_kda // kda_chunk
           conv_lags = max(int(getattr(config, "gdn_conv_kernel_dim", 4)) - 1, 1)
-          max_jumps = 2048
+          max_jumps = 4096
           batch["kda_conv_prev_idx"] = np.full((batch_size, seq_len, conv_lags), seq_len, dtype=np.int32)
           batch["kda_conv_linear_mask"] = np.zeros((batch_size, seq_len), dtype=np.int32)
           batch["kda_conv_jump_dst"] = np.full((batch_size, max_jumps), seq_len, dtype=np.int32)

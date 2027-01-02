@@ -77,7 +77,9 @@ def prepare_before_run_start(
       local = np.zeros((local_rows,) + tuple(leaf.shape[1:]), dtype=leaf.dtype)
       return multihost_dataloading._form_global_array((), local, mesh)  # pylint: disable=protected-access
 
-    warm = jax.device_put(jax.tree.map(_synthetic_global, shaped_batch), data_loader.input_data_shardings)
+    raw_warm = jax.tree.map(_synthetic_global, shaped_batch)
+    warm = data_loader.shard_batch(raw_warm)
+    del raw_warm
     jax.block_until_ready(warm)
     del warm
     timings.append(f"input reshard warm {time.perf_counter() - t:.3f} s")
@@ -471,7 +473,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None):
     # Create data_loader AFTER reordering wrapper is applied
     data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
 
-    shaped_batch = maxtext_utils.get_shaped_batch(config)
+    shaped_batch = maxtext_utils.get_shaped_batch(config, mesh=mesh)
     max_utils.maybe_bootstrap_te_moe(config, mesh, shaped_batch)
 
     state, _, state_mesh_shardings, data_iterator, _ = maxtext_utils.setup_training_state(

@@ -723,11 +723,12 @@ def flash_attention_kernel(
     q_sub_ref,
     kv_sub_ref,
     # Outputs
+    o_ref,
+    logsumexp_ref,
+    # Scratch
     m_scratch_ref,
     l_scratch_ref,
     o_scratch_ref,
-    o_ref,
-    logsumexp_ref=None,
     *,
     mask_value: float,
     grid_width: int,
@@ -851,10 +852,6 @@ def flash_attention_kernel(
     if logsumexp_ref is not None:
       assert logsumexp_ref.shape == (bq, NUM_LANES)
       logsumexp_ref[...] = (jnp.log(l) + m_scratch_ref[...]).astype(logsumexp_ref.dtype)
-
-    m_scratch_ref[...] = jnp.zeros_like(m_scratch_ref)
-    l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
-    o_scratch_ref[...] = jnp.zeros_like(o_scratch_ref)
 
 
 @overload
@@ -1079,17 +1076,15 @@ def _splash_attention_forward(
   num_scalar_prefetch = 3
 
   out_shapes = [
-      jax.ShapeDtypeStruct((bq, NUM_LANES), jnp.float32),  # m_scratch
-      jax.ShapeDtypeStruct((bq, NUM_LANES), jnp.float32),  # l_scratch
-      jax.ShapeDtypeStruct((bq, head_dim_v), jnp.float32),  # o_scratch
       jax.ShapeDtypeStruct((num_q_heads, q_seq_len, head_dim_v), q.dtype),
   ]
   out_specs = [
-      # TODO(sharadmv): convert m/l to be scratch
-      pl.BlockSpec((bq, NUM_LANES), lambda h, i, j, *_: (0, 0)),
-      pl.BlockSpec((bq, NUM_LANES), lambda h, i, j, *_: (0, 0)),
-      pl.BlockSpec((bq, head_dim_v), lambda h, i, j, *_: (0, 0)),
       pl.BlockSpec((None, bq, head_dim_v), out_index_map),
+  ]
+  scratch_shapes = [
+      pltpu.VMEM((bq, NUM_LANES), jnp.float32),  # m_scratch
+      pltpu.VMEM((bq, NUM_LANES), jnp.float32),  # l_scratch
+      pltpu.VMEM((bq, head_dim_v), jnp.float32),  # o_scratch
   ]
   if save_residuals:
     out_shapes += [
@@ -1141,6 +1136,7 @@ def _splash_attention_forward(
             in_specs=in_specs,
             out_specs=out_specs,
             grid=grid,
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "arbitrary", "arbitrary"),
@@ -1166,9 +1162,6 @@ def _splash_attention_forward(
     )
 
   (
-      _,
-      _,
-      _,
       out,
       logsumexp,
   ) = all_out
@@ -1310,8 +1303,9 @@ def _flash_attention_dq_kernel(
     q_sub_ref,
     kv_sub_ref,
     # Outputs
-    dq_scratch_ref,
     dq_ref,
+    # Scratch
+    dq_scratch_ref,
     *,
     mask_value: float,
     grid_width: int,
@@ -1396,7 +1390,6 @@ def _flash_attention_dq_kernel(
   @pl.when(j == grid_width - 1)
   def end():
     dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
-    dq_scratch_ref[...] = jnp.zeros_like(dq_scratch_ref)
 
 
 def _splash_attention_bwd_dq(
@@ -1571,12 +1564,13 @@ def _splash_attention_bwd_dq(
     in_specs += [None, None]
 
   out_shapes = [
-      jax.ShapeDtypeStruct((bq, head_dim_qk), jnp.float32),
       jax.ShapeDtypeStruct(q.shape, q.dtype),
   ]
   out_specs = [
-      pl.BlockSpec((bq, head_dim_qk), lambda *_: (0, 0)),
       pl.BlockSpec((None, bq, head_dim_qk), lambda h, i, *_: (h, i, 0)),
+  ]
+  scratch_shapes = [
+      pltpu.VMEM((bq, head_dim_qk), jnp.float32),
   ]
 
   kernel = functools.partial(
@@ -1607,17 +1601,18 @@ def _splash_attention_bwd_dq(
       phase="dq",
   )
   with jax.named_scope(kernel_name):
-    _, dq = pl.pallas_call(
+    (dq,) = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=num_scalar_prefetch,
             in_specs=in_specs,
             out_specs=out_specs,
             grid=grid,
+            scratch_shapes=scratch_shapes,
         ),
         out_shape=out_shapes,
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary", "arbitrary", "arbitrary"),
+            dimension_semantics=("parallel", "arbitrary", "arbitrary"),
         ),
         name=kernel_name,
         interpret=interpret,
@@ -1664,12 +1659,13 @@ def _flash_attention_dkv_kernel(
     q_sub_ref,
     kv_sub_ref,
     # Outputs
-    dq_scratch_ref,
-    dk_scratch_ref,
-    dv_scratch_ref,
     dq_ref,
     dk_ref,
     dv_ref,
+    # Scratch
+    dq_scratch_ref,
+    dk_scratch_ref,
+    dv_scratch_ref,
     *,
     num_q_heads: int,
     num_kv_heads: int,
@@ -1686,33 +1682,29 @@ def _flash_attention_dkv_kernel(
     mask_function: MaskFunctionType | None,
 ):
   """Backward pass for the DKV part of splash attention."""
+  del is_mqa
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
-  kv_index, q_head_index, q_index = (
+  kv_head_index, kv_index, q_head_in_group, q_index = (
       pl.program_id(0),
       pl.program_id(1),
       pl.program_id(2),
+      pl.program_id(3),
   )
-  should_initialize = q_index == 0
-
-  q_heads_per_kv_heads = None
-  q_head_index_per_kv_head = None
-
-  # Consider this situation:
-  # Q_heads:   0, 1, 2, 3, 4, 5, 6, 7
-  # KV_heads:  0,    1,    2,    3
-  # The gradient scratch buffers should be initialized for Q_heads 0, 2, 4, 6
-  # (first Q_heads to 'see' a new KV_head).
-  # The gradient output buffers should be written for Q_heads 1, 3, 5, 7 (last
-  # Q_heads to 'see' the current KV_head).
-
-  # We can use the same logic for both MQA and GA (grouped attention).
-  # But for MQA there is no need for the rem instruction, so we skip it.
-  if is_mqa:
-    should_initialize = jnp.logical_and(should_initialize, q_head_index == 0)
-  elif num_kv_heads < num_q_heads:
-    q_heads_per_kv_heads = num_q_heads // num_kv_heads
-    q_head_index_per_kv_head = lax.rem(q_head_index, q_heads_per_kv_heads)
-    should_initialize = jnp.logical_and(should_initialize, q_head_index_per_kv_head == 0)
+  q_heads_per_kv_head = num_q_heads // num_kv_heads
+  if q_heads_per_kv_head == 1:
+    q_head_index = kv_head_index
+    should_initialize = q_index == 0
+    should_write = q_index == grid_width - 1
+  else:
+    q_head_index = (
+        q_head_in_group
+        if num_kv_heads == 1
+        else kv_head_index * q_heads_per_kv_head + q_head_in_group
+    )
+    should_initialize = jnp.logical_and(q_index == 0, q_head_in_group == 0)
+    should_write = jnp.logical_and(
+        q_index == grid_width - 1, q_head_in_group == q_heads_per_kv_head - 1
+    )
 
   @pl.when(should_initialize)
   def init():
@@ -1816,23 +1808,10 @@ def _flash_attention_dkv_kernel(
     assert dq_ref is not None
     dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
 
-  should_write = q_index == grid_width - 1
-  if is_mqa:
-    should_write = jnp.logical_and(should_write, q_head_index == num_q_heads - 1)
-  elif num_kv_heads < num_q_heads:
-    should_write = jnp.logical_and(
-        should_write, q_head_index_per_kv_head == q_heads_per_kv_heads - 1  # pyrefly: ignore[unsupported-operation]
-    )
-
   @pl.when(should_write)
   def end():
     dk_ref[...] = dk_scratch_ref[...].astype(dk_ref.dtype)
     dv_ref[...] = dv_scratch_ref[...].astype(dv_ref.dtype)
-    if dq_scratch_ref is not None:
-      dq_scratch_ref[...] = jnp.zeros_like(dq_scratch_ref)
-
-    dk_scratch_ref[...] = jnp.zeros_like(dk_scratch_ref)
-    dv_scratch_ref[...] = jnp.zeros_like(dv_scratch_ref)
 
 
 def _splash_attention_bwd_dkv(
@@ -1893,19 +1872,29 @@ def _splash_attention_bwd_dkv(
     grid_width = q_seq_len // bq
 
   grid = (
+      num_kv_heads,
       kv_seq_len // bkv,
-      num_q_heads,
+      q_heads_per_kv_head,
       grid_width,
   )
 
+  def _q_head_index(kv_head_index, q_head_in_group):
+    if q_heads_per_kv_head == 1:
+      return kv_head_index
+    if num_kv_heads == 1:
+      return q_head_in_group
+    return kv_head_index * q_heads_per_kv_head + q_head_in_group
+
   def o_index_map(
+      kv_head_index,
       kv_index,
-      head_index,
+      q_head_in_group,
       q_index,
       data_next_ref,
       block_mask_ref,
       mask_next_ref=None,
   ):
+    head_index = _q_head_index(kv_head_index, q_head_in_group)
     next_i, *_ = _next_nonzero(
         head_index,
         q_index,
@@ -1920,13 +1909,15 @@ def _splash_attention_bwd_dkv(
   o_spec = pl.BlockSpec((None, bq, head_dim_v), o_index_map)
 
   def q_index_map(
+      kv_head_index,
       kv_index,
-      head_index,
+      q_head_in_group,
       q_index,
       data_next_ref,
       block_mask_ref,
       mask_next_ref=None,
   ):
+    head_index = _q_head_index(kv_head_index, q_head_in_group)
     next_i, *_ = _next_nonzero(
         head_index,
         q_index,
@@ -1940,8 +1931,8 @@ def _splash_attention_bwd_dkv(
 
   q_spec = pl.BlockSpec(from_head_minor((None, bq, head_dim_qk), q_layout), q_index_map)
 
-  def k_index_map(kv_index, head_index, *_):
-    prefix = () if is_mqa else (_div(head_index, q_heads_per_kv_head),)
+  def k_index_map(kv_head_index, kv_index, *_):
+    prefix = () if is_mqa else (kv_head_index,)
     return from_head_minor((*prefix, kv_index, 0), k_layout)
 
   k_spec = pl.BlockSpec(
@@ -1952,8 +1943,8 @@ def _splash_attention_bwd_dkv(
       k_index_map,
   )
 
-  def v_index_map(kv_index, head_index, *_):
-    prefix = () if is_mqa else (_div(head_index, q_heads_per_kv_head),)
+  def v_index_map(kv_head_index, kv_index, *_):
+    prefix = () if is_mqa else (kv_head_index,)
     return from_head_minor((*prefix, kv_index, 0), v_layout)
 
   v_spec = pl.BlockSpec(
@@ -1966,21 +1957,21 @@ def _splash_attention_bwd_dkv(
 
   if use_fused_bwd_kernel:
 
-    def dq_index_map(kv_index, head_index, q_index, *_):
+    def dq_index_map(kv_head_index, kv_index, q_head_in_group, q_index, *_):
+      head_index = _q_head_index(kv_head_index, q_head_in_group)
       return (kv_index, head_index, q_index, 0)
 
     dq_spec = pl.BlockSpec((None, None, bq, head_dim_qk), dq_index_map)
     dq_shape = jax.ShapeDtypeStruct((kv_seq_len // bkv, *q.shape), q.dtype)
     if bkv == bkv_compute:
-      dq_scratch_spec = dq_scratch_shape = None
+      dq_scratch_shape = None
     else:
-      dq_scratch_spec = pl.BlockSpec((bq, head_dim_qk), lambda *_: (0, 0))
-      dq_scratch_shape = jax.ShapeDtypeStruct((bq, head_dim_qk), jnp.float32)
+      dq_scratch_shape = pltpu.VMEM((bq, head_dim_qk), jnp.float32)
   else:
-    dq_spec = dq_shape = dq_scratch_spec = dq_scratch_shape = None
+    dq_spec = dq_shape = dq_scratch_shape = None
 
-  def dkv_index_map(kv_index, head_index, *_):
-    prefix = () if is_mqa else (_div(head_index, q_heads_per_kv_head),)
+  def dkv_index_map(kv_head_index, kv_index, *_):
+    prefix = () if is_mqa else (kv_head_index,)
     return (*prefix, kv_index, 0)
 
   dk_spec = pl.BlockSpec(
@@ -1994,13 +1985,15 @@ def _splash_attention_bwd_dkv(
   )
 
   def mask_index_map(
+      kv_head_index,
       kv_index,
-      head_index,
+      q_head_in_group,
       q_index,
       data_next_ref,
       block_mask_ref,
-      mask_next_ref,
+      mask_next_ref=None,
   ):
+    head_index = _q_head_index(kv_head_index, q_head_in_group)
     _, next_m, *_ = _next_nonzero(
         head_index,
         q_index,
@@ -2015,13 +2008,15 @@ def _splash_attention_bwd_dkv(
   mask_spec = pl.BlockSpec((None, bkv, bq), mask_index_map)
 
   def q_segment_ids_index_map(
+      kv_head_index,
       kv_index,
-      head_index,
+      q_head_in_group,
       q_index,
       data_next_ref,
       block_mask_ref,
       mask_next_ref=None,
   ):
+    head_index = _q_head_index(kv_head_index, q_head_in_group)
     next_i, *_ = _next_nonzero(
         head_index,
         q_index,
@@ -2033,7 +2028,8 @@ def _splash_attention_bwd_dkv(
     )
     return 0, next_i
 
-  def kv_segment_ids_index_map(kv_index, *_):
+  def kv_segment_ids_index_map(kv_head_index, kv_index, *_):
+    del kv_head_index
     return kv_index, 0
 
   if segment_ids is not None:
@@ -2048,13 +2044,15 @@ def _splash_attention_bwd_dkv(
   do_spec = o_spec
 
   def logsumexp_index_map(
+      kv_head_index,
       kv_index,
-      head_index,
+      q_head_in_group,
       q_index,
       data_next_ref,
       block_mask_ref,
       mask_next_ref=None,
   ):
+    head_index = _q_head_index(kv_head_index, q_head_in_group)
     next_i, *_ = _next_nonzero(
         head_index,
         q_index,
@@ -2121,20 +2119,19 @@ def _splash_attention_bwd_dkv(
     in_specs += [None, None]
 
   out_shapes = [
-      dq_scratch_shape,
-      jax.ShapeDtypeStruct((bkv, head_dim_qk), jnp.float32),
-      jax.ShapeDtypeStruct((bkv, head_dim_v), jnp.float32),
       dq_shape,
       jax.ShapeDtypeStruct(k.shape, k.dtype),
       jax.ShapeDtypeStruct(v.shape, v.dtype),
   ]
   out_specs = [
-      dq_scratch_spec,
-      pl.BlockSpec((bkv, head_dim_qk), lambda *_: (0, 0)),
-      pl.BlockSpec((bkv, head_dim_v), lambda *_: (0, 0)),
       dq_spec,
       dk_spec,
       dv_spec,
+  ]
+  scratch_shapes = [
+      dq_scratch_shape,
+      pltpu.VMEM((bkv, head_dim_qk), jnp.float32),
+      pltpu.VMEM((bkv, head_dim_v), jnp.float32),
   ]
 
   kernel = functools.partial(
@@ -2169,23 +2166,28 @@ def _splash_attention_bwd_dkv(
       is_segmented=segment_ids is not None,
       phase="dkv",
   )
+  # Each KV-head group owns disjoint dk/dv (and dq when fused) slices and
+  # accumulates in per-core VMEM scratch, so dim 0 (num_kv_heads) is parallel
+  # whenever there are multiple KV heads.
+  dimension_semantics = (
+      "parallel" if (not is_mqa and num_kv_heads > 1) else "arbitrary",
+      "arbitrary",
+      "arbitrary",
+      "arbitrary",
+  )
   with jax.named_scope(kernel_name):
-    _, _, _, dq_unreduced, dk, dv = pl.pallas_call(
+    dq_unreduced, dk, dv = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=num_scalar_prefetch,
             in_specs=in_specs,
             out_specs=out_specs,
             grid=grid,
+            scratch_shapes=scratch_shapes,
         ),
         out_shape=out_shapes,
-        # We set all dimensions to arbitrary because:
-        # 1) for kv_seq_len, the splash attention prefetch schedule assumes no
-        #    megacore
-        # 2) for heads, we are reducing over heads
-        # 3) for q_seq_len, we are reducing over it to compute dkv
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary", "arbitrary", "arbitrary"),
+            dimension_semantics=dimension_semantics,
         ),
         name=kernel_name,
         interpret=interpret,

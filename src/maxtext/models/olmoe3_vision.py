@@ -657,6 +657,28 @@ class OLMo35ConnectorMLP(nnx.Module):
     return self.w2(gate * self.w3(x))
 
 
+def _connector_chunk_pooled(pooled_per_rank: int, chunk: int) -> int:
+  """Select connector scan chunk size in pooled patches (0 disables scan).
+
+  Each crop yields ~128-196 pooled patches. When a single crop-scale chunk (`chunk * 128`
+  or `chunk * 196`) already covers all `pooled_per_rank` patches on real inputs
+  (`pooled_per_rank >= 128`), return 0 instead of falling through to `mult=1` (which would
+  create a 128-step scan broadcasting `[128, 9728, 1536]` = 8.9 GiB of connector dW!).
+  Tiny unit tests (`pooled_per_rank < 128`) still fall through to `mult=1`.
+  """
+  if chunk <= 0:
+    return 0
+  for mult in (196, 128):
+    cand = chunk * mult
+    if pooled_per_rank > cand and pooled_per_rank % cand == 0:
+      return cand
+  if pooled_per_rank >= 128:
+    return 0
+  if pooled_per_rank > chunk and pooled_per_rank % chunk == 0:
+    return chunk
+  return 0
+
+
 class OLMo35VisionConnector(nnx.Module):
   """Molmo2 / OLMo 3.5 gather-pool-project vision connector."""
 
@@ -749,13 +771,7 @@ class OLMo35VisionConnector(nnx.Module):
     pooled_per_rank = n_pooled // cp_size if cp_size > 1 else n_pooled
     remat = bool(getattr(self.config, "olmo_vit_remat_blocks", True))
 
-    chunk_pooled = 0
-    if chunk > 0:
-      for mult in (196, 128, 1):
-        cand = chunk * mult
-        if pooled_per_rank > cand and pooled_per_rank % cand == 0:
-          chunk_pooled = cand
-          break
+    chunk_pooled = _connector_chunk_pooled(pooled_per_rank, chunk)
 
     if chunk_pooled > 0:
       n_chunks = pooled_per_rank // chunk_pooled
@@ -841,13 +857,7 @@ class OLMo35VisionConnector(nnx.Module):
     pooled_per_rank = n_pooled // cp_size if cp_size > 1 else n_pooled
     remat = bool(getattr(self.config, "olmo_vit_remat_blocks", True))
 
-    chunk_pooled = 0
-    if chunk > 0:
-      for mult in (196, 128, 1):
-        cand = chunk * mult
-        if pooled_per_rank > cand and pooled_per_rank % cand == 0:
-          chunk_pooled = cand
-          break
+    chunk_pooled = _connector_chunk_pooled(pooled_per_rank, chunk)
 
     if chunk_pooled > 0:
       n_chunks = pooled_per_rank // chunk_pooled

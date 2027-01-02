@@ -75,8 +75,7 @@ class DataLoaderTest(unittest.TestCase):
 
     self.assertEqual(batch["inputs"].shape, expected_batch["inputs"].shape)
     self.assertTrue((batch["inputs"] == expected_batch["inputs"]).all())
-    self.assertEqual(data_loader.last_batch["inputs"].shape, expected_batch["inputs"].shape)
-    self.assertTrue((data_loader.last_batch["inputs"] == expected_batch["inputs"]).all())
+    self.assertIsNone(data_loader.last_batch)
     self.mock_data_iterator.__next__.assert_called_once()
 
   def test_load_next_batch_reuse_true(self):
@@ -111,14 +110,12 @@ class DataLoaderTest(unittest.TestCase):
     batch_1 = data_loader.load_next_batch()
     self.assertEqual(batch_1["inputs"].shape, expected_batch_1["inputs"].shape)
     self.assertTrue((batch_1["inputs"] == expected_batch_1["inputs"]).all())
-    self.assertEqual(data_loader.last_batch["inputs"].shape, expected_batch_1["inputs"].shape)
-    self.assertTrue((data_loader.last_batch["inputs"] == expected_batch_1["inputs"]).all())
+    self.assertIsNone(data_loader.last_batch)
 
     batch_2 = data_loader.load_next_batch()  # Should not reuse batch
     self.assertEqual(batch_2["inputs"].shape, expected_batch_2["inputs"].shape)
     self.assertTrue((batch_2["inputs"] == expected_batch_2["inputs"]).all())
-    self.assertEqual(data_loader.last_batch["inputs"].shape, expected_batch_2["inputs"].shape)
-    self.assertTrue((data_loader.last_batch["inputs"] == expected_batch_2["inputs"]).all())
+    self.assertIsNone(data_loader.last_batch)
 
     self.assertEqual(self.mock_data_iterator.__next__.call_count, 2)
 

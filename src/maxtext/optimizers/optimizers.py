@@ -410,7 +410,9 @@ def skip_step_on_spikes(
       return inner_updates, inner_state
 
     inner_updates, new_inner_state = jax.lax.cond(is_ok, do_update, skip_update)
-    new_count = jnp.where(is_finite, count + 1, count)
+    # In nonfinite_only mode rolling stats are unused, so advance count on every step so inner
+    # LR schedules stay strictly aligned with training step (matching the docstring and OLMo-core).
+    new_count = (count + 1) if nonfinite_only else jnp.where(is_finite, count + 1, count)
     new_inner_state = _set_schedule_counts(new_inner_state, new_count)
 
     # Update rolling buffers only on finite steps (append finite spikes so regime shifts can adapt,

@@ -58,6 +58,7 @@ from maxtext.common.common_types import Config, BATCH, LENGTH, EMBED
 from maxtext.kernels import head_norm  # pylint: disable=no-name-in-module
 from maxtext.kernels import kda  # pylint: disable=no-name-in-module
 from maxtext.kernels.kda import branch_gather as kda_branch_gather_ops  # pylint: disable=no-name-in-module
+from maxtext.kernels.kda import branched_conv as kda_branched_conv_ops  # pylint: disable=no-name-in-module
 from maxtext.kernels.kda import intra as kda_intra  # pylint: disable=no-name-in-module
 from maxtext.kernels.kda import scan as kda_scan  # pylint: disable=no-name-in-module
 from maxtext.layers import attentions
@@ -396,6 +397,71 @@ def _extract_kda_branch_plan(olmo_v8_meta: None | dict[str, Any]):
   )
 
 
+# Optional test override enabling TPU Pallas fused branched conv+SiLU+L2Norm on CPU via interpret mode.
+_PALLAS_BRANCHED_CONV_INTERPRET: bool | Any = False
+
+
+@contextlib.contextmanager
+def _override_pallas_branched_conv_interpret(interpret: bool | Any):
+  """Context manager overriding Pallas branched-conv interpret mode for host parity tests."""
+  global _PALLAS_BRANCHED_CONV_INTERPRET
+  prev = _PALLAS_BRANCHED_CONV_INTERPRET
+  _PALLAS_BRANCHED_CONV_INTERPRET = interpret
+  try:
+    yield
+  finally:
+    _PALLAS_BRANCHED_CONV_INTERPRET = prev
+
+
+def _is_tpu_platform() -> bool:
+  if jax.default_backend() == "tpu":
+    return True
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh is not None and getattr(mesh, "abstract_device", None) is not None:
+    return getattr(mesh.abstract_device, "platform", None) == "tpu"
+  return False
+
+
+def _select_pallas_conv_block_t(seq_len: int, max_dim: int) -> int | None:
+  """Select a shared 2-core Mosaic-legal `B_T` so `qk_f` and `v_f` reuse one `ConvJumpPlan`."""
+  if seq_len < 256 or seq_len % 128 != 0:
+    return None
+  if max_dim <= 512 and seq_len % 512 == 0:
+    return 256
+  if seq_len % 256 == 0 and 128 * max_dim <= 131072:
+    return 128
+  return None
+
+
+def _can_use_pallas_branched_conv(
+    cfg: Config,
+    *,
+    t_full: int,
+    h_loc: int,
+    dk: int,
+    dv_loc: int,
+    conv_size: int,
+    x_dtype: jnp.dtype,
+    w_dtype: jnp.dtype,
+) -> tuple[bool, int | None, bool | Any]:
+  """Check whether 2-core TPU Pallas `kda_branched_conv_silu_l2norm` is eligible."""
+  interpret = _PALLAS_BRANCHED_CONV_INTERPRET
+  if not (bool(interpret) or _is_tpu_platform()):
+    return False, None, False
+  if cfg.kda_conv_in_compute_dtype or not cfg.kda_pallas_fused or conv_size != 4:
+    return False, None, False
+  if x_dtype not in (jnp.bfloat16, jnp.float32) or w_dtype != jnp.float32:
+    return False, None, False
+  d_qk = 2 * h_loc * dk
+  d_v = h_loc * dv_loc
+  if dk < 128 or d_v < 128 or dk % 128 != 0 or d_qk % 128 != 0 or d_v % 128 != 0 or d_qk > 1024 or d_v > 1024:
+    return False, None, False
+  block_t = _select_pallas_conv_block_t(t_full, max(d_qk, d_v))
+  if block_t is None:
+    return False, None, False
+  return True, block_t, interpret
+
+
 def _pad_and_gather_kda_inputs(q, k, v, log_decay, beta, gather_idx):
   """Append 1 zero sentinel token at index ``T`` and gather chunk-aligned KDA sequence ``[B, T_kda, ...]``."""
   b_idx = jnp.arange(q.shape[0])[:, None]
@@ -434,6 +500,106 @@ def _fast_gather_kda_inputs(
       beta, chunk_src_start, chunk_valid_len, gather_idx, scatter_idx
   )
   return q_k, k_k, v_k, ld_k, beta_k
+
+
+def _cp_a2a_heads_to_seq(
+    x: jnp.ndarray,
+    *,
+    axis_name: str,
+    cp_size: int,
+    h_loc: int,
+) -> jnp.ndarray:
+  """Exchange `[b_loc, t_loc, cp_size * h_loc, d]` from head-split to sequence-full layout.
+
+  Runs `jax.lax.all_to_all` on rank-3 `[b_loc * t_loc, cp_size, h_loc * d]` with
+  `split_axis=1, concat_axis=1, tiled=False` (symmetric in forward and reverse-mode
+  transpose) and returns a size-1-free view (`[cp_size, t_loc, d]` for `b_loc == 1,
+  h_loc == 1`, `[cp_size, t_loc, h_loc, d]` for `b_loc == 1, h_loc > 1`,
+  `[b_loc, cp_size, t_loc, d]` for `b_loc > 1, h_loc == 1`, or
+  `[b_loc, cp_size, t_loc, h_loc, d]` otherwise).
+
+  Using `tiled=False` on `[b_loc * t_loc, cp_size, h_loc * d]` with the transpose placed
+  after forward `all_to_all` (and therefore BEFORE backward `all_to_all`) prevents XLA from
+  folding a leading reshape into `all-to-all(bf16[1, T_full, 1, D], dims={1})`, which on TPU
+  v4 forces `T(2, 128)` padding copies and degenerate `reduce(dims={1, 2})` repacks.
+  """
+  b_loc, t_loc, _, d = x.shape
+  hd = h_loc * d
+  x_a2a = x.reshape(b_loc * t_loc, cp_size, hd)
+  y_a2a = jax.lax.all_to_all(x_a2a, axis_name=axis_name, split_axis=1, concat_axis=1, tiled=False)
+  if b_loc == 1:
+    y_t = y_a2a.transpose(1, 0, 2)  # [cp_size, t_loc, hd]
+    return y_t if h_loc == 1 else y_t.reshape(cp_size, t_loc, h_loc, d)
+  y_t = y_a2a.reshape(b_loc, t_loc, cp_size, hd).transpose(0, 2, 1, 3)  # [b_loc, cp_size, t_loc, hd]
+  return y_t if h_loc == 1 else y_t.reshape(b_loc, cp_size, t_loc, h_loc, d)
+
+
+def _cp_a2a_beta_heads_to_seq(
+    beta_: jnp.ndarray,
+    *,
+    axis_name: str,
+    cp_size: int,
+    h_loc: int,
+) -> jnp.ndarray:
+  """Exchange `beta_` `[b_loc, t_loc, cp_size * h_loc] -> [b_loc, cp_size * t_loc, h_loc]`.
+
+  When `h_loc == 1` and `t_loc % 128 == 0`, packs 128-token blocks as the minor axis
+  `[b_loc * (t_loc // 128), cp_size, 128]` with `split_axis=1, concat_axis=1, tiled=False`
+  so both forward and backward `all_to_all` stay in exact `T(8, 128)` (zero padding vs
+  128x padded `f32[1, T_full, 1]{2,0,1:T(1,128)}` + `reduce(dims={1, 2})`).
+  """
+  b_loc, t_loc, _ = beta_.shape
+  t_full = cp_size * t_loc
+  if h_loc == 1 and t_loc % 128 == 0:
+    n_loc = t_loc // 128
+    if b_loc == 1 and n_loc == 1:
+      b_a2a = beta_.reshape(128, cp_size).transpose(1, 0)  # [cp_size, 128]
+      y_a2a = jax.lax.all_to_all(b_a2a, axis_name=axis_name, split_axis=0, concat_axis=0, tiled=False)
+      return y_a2a.reshape(1, t_full, 1)
+    if b_loc == 1:
+      b_a2a = beta_.reshape(n_loc, 128, cp_size).transpose(0, 2, 1)  # [n_loc, cp_size, 128]
+      y_a2a = jax.lax.all_to_all(b_a2a, axis_name=axis_name, split_axis=1, concat_axis=1, tiled=False)
+      return y_a2a.transpose(1, 0, 2).reshape(1, t_full, 1)
+    b_a2a = beta_.reshape(b_loc, n_loc, 128, cp_size).transpose(0, 1, 3, 2).reshape(b_loc * n_loc, cp_size, 128)
+    y_a2a = jax.lax.all_to_all(b_a2a, axis_name=axis_name, split_axis=1, concat_axis=1, tiled=False)
+    return y_a2a.reshape(b_loc, n_loc, cp_size, 128).transpose(0, 2, 1, 3).reshape(b_loc, t_full, 1)
+  if h_loc == 1:
+    b_a2a = beta_.reshape(b_loc * t_loc, cp_size)
+    y_a2a = jax.lax.all_to_all(b_a2a, axis_name=axis_name, split_axis=1, concat_axis=1, tiled=False)
+    if b_loc == 1:
+      return y_a2a.transpose(1, 0).reshape(1, t_full, 1)
+    return y_a2a.reshape(b_loc, t_loc, cp_size).transpose(0, 2, 1).reshape(b_loc, t_full, 1)
+  b_a2a = beta_.reshape(b_loc * t_loc, cp_size, h_loc)
+  y_a2a = jax.lax.all_to_all(b_a2a, axis_name=axis_name, split_axis=1, concat_axis=1, tiled=False)
+  if b_loc == 1:
+    return y_a2a.transpose(1, 0, 2).reshape(1, t_full, h_loc)
+  return y_a2a.reshape(b_loc, t_loc, cp_size, h_loc).transpose(0, 2, 1, 3).reshape(b_loc, t_full, h_loc)
+
+
+def _cp_a2a_seq_to_heads(
+    x_full: jnp.ndarray,
+    *,
+    axis_name: str,
+    cp_size: int,
+    b_loc: int,
+    t_loc: int,
+    h_loc: int,
+    dv_loc: int,
+) -> jnp.ndarray:
+  """Exchange `[b_loc, cp_size * t_loc, ...]` -> `[b_loc, t_loc, cp_size * h_loc, dv_loc]`.
+
+  Transposes `[cp_size, t_loc, h_loc * dv_loc]` -> `[t_loc, cp_size, h_loc * dv_loc]` BEFORE
+  `all_to_all(split_axis=1, concat_axis=1, tiled=False)` so the collective always operates on
+  rank-3 `[b_loc * t_loc, cp_size, h_loc * dv_loc]` (`dims={1}`, TPU layout `{2,0,1:T(8,128)}`)
+  in both forward and backward, eliminating `T(2, 128)` copies and `reduce(dims={1, 2})` repacks.
+  """
+  hd = h_loc * dv_loc
+  if b_loc == 1:
+    x_a2a = x_full.reshape(cp_size, t_loc, hd).transpose(1, 0, 2)  # [t_loc, cp_size, hd]
+  else:
+    x_a2a = x_full.reshape(b_loc, cp_size, t_loc, hd).transpose(0, 2, 1, 3).reshape(b_loc * t_loc, cp_size, hd)
+  y_a2a = jax.lax.all_to_all(x_a2a, axis_name=axis_name, split_axis=1, concat_axis=1, tiled=False)
+  return y_a2a.reshape(b_loc, t_loc, cp_size * h_loc, dv_loc)
 
 
 class OLMoE3KimiDeltaAttention(nnx.Module):
@@ -607,6 +773,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     batch, seq_len, _ = x.shape
     heads, dk, dv = self.num_heads, self.head_k_dim, self.head_v_dim
     branch_plan = _extract_kda_branch_plan(olmo_v8_meta)
+    conv_jump_plan = olmo_v8_meta.get("kda_conv_jump_plan") if olmo_v8_meta is not None else None
     a_log_eff, dt_bias_eff = self._effective_decay_params(delta_A_log, delta_dt_bias)
 
     # An fp32 conv weight otherwise promotes q/k/v (and their kernel residuals) to fp32.
@@ -640,6 +807,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
           cp_axis,
           cp_size,
           branch_plan=branch_plan,
+          conv_jump_plan=conv_jump_plan,
           a_log_eff=a_log_eff,
           dt_bias_eff=dt_bias_eff,
       )
@@ -802,6 +970,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       cp_axis: str,
       cp_size: int,
       branch_plan=None,
+      conv_jump_plan=None,
       a_log_eff=None,
       dt_bias_eff=None,
   ) -> jnp.ndarray:
@@ -812,7 +981,11 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     ``all_to_all`` exchanges ``[B_loc, T/CP, H, 3*dk+dv] -> [B_loc, T, H/CP, 3*dk+dv]``.
     For ``CP > H`` (e.g. ``CP = 16, 32`` with ``H = 8, dv = 512``), each head's linear
     value columns are additionally partitioned into ``v_splits = CP // H`` independent
-    slices ``dv_loc = dv // v_splits`` before ``o_norm`` (exact across document resets).
+    slices ``dv_loc = dv // v_splits`` before ``o_norm`` (exact across document resets):
+    ``v`` is exchanged via a ``cp_size``-way ``all_to_all``, while ``[raw_g, q, k]``
+    uses factorized 2-stage communication (``H``-way ``all_to_all`` + ``v_splits``-way
+    local ``all_gather``, avoiding ``v_splits``x duplicate traffic on the global
+    ``all_to_all``).
     """
     cfg = self.config
     heads, dk, dv = self.num_heads, self.head_k_dim, self.head_v_dim
@@ -867,18 +1040,16 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       a_log_h = a_log_val
       dt_bias_h = dt_bias_val.reshape(heads, dk)
     else:
-      qkrg = jnp.concatenate(
-          [
-              q_in.reshape(batch, seq_len, heads, dk),
-              k_in.reshape(batch, seq_len, heads, dk),
-              raw_g.reshape(batch, seq_len, heads, dk),
-          ],
-          axis=-1,
-      )
+      # Single global `cp_size`-way `all_to_all` in `[q, k, v, raw_g]` order: drives all
+      # 3D TPU v4 torus axes concurrently in clean `{2,1,0}` `T(8,128)` layout (faster than
+      # 2-stage A2A+AG/RS on both `4x4x8` and `8x8x48` Hero's open `Z=4` subline, and feeds
+      # fused Pallas `qk`/`v` conv kernels with zero layout transposes).
       packed_in = jnp.concatenate(
           [
-              jnp.repeat(qkrg, v_splits, axis=2),
+              jnp.repeat(q_in.reshape(batch, seq_len, heads, dk), v_splits, axis=2),
+              jnp.repeat(k_in.reshape(batch, seq_len, heads, dk), v_splits, axis=2),
               v_in.reshape(batch, seq_len, cp_size, dv_loc),
+              jnp.repeat(raw_g.reshape(batch, seq_len, heads, dk), v_splits, axis=2),
           ],
           axis=-1,
       )
@@ -900,9 +1071,10 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         PartitionSpec(cp_axis),  # a_log_h
         PartitionSpec(cp_axis, None),  # dt_bias_h
     ]
-    if has_segments:
-      in_specs.append(PartitionSpec(batch_axes, cp_axis))
     has_branch_plan = branch_plan is not None
+    need_seg_full = has_segments and not has_branch_plan
+    if need_seg_full:
+      in_specs.append(PartitionSpec(batch_axes, cp_axis))
     fast_branch_plan = has_branch_plan and len(branch_plan) == 10
     chunk = cfg.gdn_chunk_size
     if has_branch_plan:
@@ -927,6 +1099,26 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     state_dtype_jnp = jnp.float32 if cfg.gdn_state_dtype == "float32" else jnp.bfloat16
     inv_prec = getattr(jax.lax.Precision, cfg.kda_inverse_precision.upper())
 
+    use_pallas_conv, conv_bt, conv_interpret = _can_use_pallas_branched_conv(
+        cfg,
+        t_full=seq_len,
+        h_loc=h_loc,
+        dk=dk,
+        dv_loc=dv_loc,
+        conv_size=q_conv.shape[-1],
+        x_dtype=x.dtype,
+        w_dtype=q_conv.dtype,
+    )
+    use_pallas_conv = use_pallas_conv and (fast_branch_plan or not has_branch_plan)
+    has_precomputed_jump_plan = (
+        use_pallas_conv
+        and fast_branch_plan
+        and conv_jump_plan is not None
+        and conv_jump_plan.block_start.shape[1] == seq_len // conv_bt
+    )
+    if has_precomputed_jump_plan:
+      in_specs.append(kda_branched_conv_ops.ConvJumpPlan(*([PartitionSpec(batch_axes, None)] * 8)))
+
     @functools.partial(
         jax.shard_map,
         mesh=self.mesh,
@@ -936,12 +1128,16 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     )
     def _run_cp(packed_, beta_, qc_, kc_, vc_, alog_, dtb_, *extra_args):
       b_loc, t_loc = packed_.shape[0], packed_.shape[1]
-      packed_full = jax.lax.all_to_all(packed_, axis_name=cp_axis, split_axis=2, concat_axis=1, tiled=True)
-      beta_full = jax.lax.all_to_all(beta_, axis_name=cp_axis, split_axis=2, concat_axis=1, tiled=True)
-      t_full = packed_full.shape[1]
+      t_full = t_loc * cp_size
       arg_idx = 0
-      if has_segments:
-        seg_full = jax.lax.all_gather(extra_args[arg_idx].astype(jnp.int32), axis_name=cp_axis, axis=1, tiled=True)
+      packed_t = _cp_a2a_heads_to_seq(packed_, axis_name=cp_axis, cp_size=cp_size, h_loc=h_loc)
+      beta_full = _cp_a2a_beta_heads_to_seq(beta_, axis_name=cp_axis, cp_size=cp_size, h_loc=h_loc)
+      if need_seg_full:
+        seg_in = extra_args[arg_idx].astype(jnp.int32)
+        if b_loc == 1:
+          seg_full = jax.lax.all_gather(seg_in.reshape(t_loc), axis_name=cp_axis, axis=0, tiled=True).reshape(1, t_full)
+        else:
+          seg_full = jax.lax.all_gather(seg_in, axis_name=cp_axis, axis=1, tiled=True)
         arg_idx += 1
       else:
         seg_full = None
@@ -959,29 +1155,90 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
               resets_,
               branch_ops_,
           ) = extra_args[arg_idx : arg_idx + 10]
+          arg_idx += 10
           conv_prev_ = None
         else:
           conv_prev_, gather_, scatter_, resets_, branch_ops_ = extra_args[arg_idx : arg_idx + 5]
+          arg_idx += 5
           conv_lin_mask_ = jump_dst_ = jump_src_ = jump_tap_ = chunk_src_start_ = chunk_valid_len_ = None
       else:
         conv_prev_ = gather_ = scatter_ = resets_ = branch_ops_ = None
         conv_lin_mask_ = jump_dst_ = jump_src_ = jump_tap_ = chunk_src_start_ = chunk_valid_len_ = None
+      precomputed_jump_plan_ = extra_args[arg_idx] if has_precomputed_jump_plan else None
 
-      if v_splits == 1:
-        q_f = packed_full[..., :dk].reshape(b_loc, t_full, h_loc * dk)
-        k_f = packed_full[..., dk : 2 * dk].reshape(b_loc, t_full, h_loc * dk)
-        v_f = packed_full[..., 2 * dk : 2 * dk + dv_loc].reshape(b_loc, t_full, h_loc * dv_loc)
-        rg_f = packed_full[..., 2 * dk + dv_loc :]
+      if use_pallas_conv:
+        if h_loc == 1:
+          qk_f = packed_t[..., : 2 * dk].reshape(b_loc, t_full, 2 * dk)
+          v_f = packed_t[..., 2 * dk : 2 * dk + dv_loc].reshape(b_loc, t_full, dv_loc)
+          rg_f = packed_t[..., 2 * dk + dv_loc :].reshape(b_loc, t_full, 1, dk)
+        else:
+          q_f = packed_t[..., :dk].reshape(b_loc, t_full, h_loc * dk)
+          k_f = packed_t[..., dk : 2 * dk].reshape(b_loc, t_full, h_loc * dk)
+          qk_f = jnp.concatenate([q_f, k_f], axis=-1)
+          v_f = packed_t[..., 2 * dk : 2 * dk + dv_loc].reshape(b_loc, t_full, h_loc * dv_loc)
+          rg_f = packed_t[..., 2 * dk + dv_loc :].reshape(b_loc, t_full, h_loc, dk)
+      elif fast_branch_plan and h_loc == 1:
+        qkv_f = packed_t[..., : 2 * dk + dv_loc].reshape(b_loc, t_full, 2 * dk + dv_loc)
+        rg_f = packed_t[..., 2 * dk + dv_loc :].reshape(b_loc, t_full, 1, dk)
       else:
-        q_f = packed_full[..., :dk].reshape(b_loc, t_full, h_loc * dk)
-        k_f = packed_full[..., dk : 2 * dk].reshape(b_loc, t_full, h_loc * dk)
-        rg_f = packed_full[..., 2 * dk : 3 * dk]
-        v_f = packed_full[..., 3 * dk :].reshape(b_loc, t_full, h_loc * dv_loc)
+        q_f = packed_t[..., :dk].reshape(b_loc, t_full, h_loc * dk)
+        k_f = packed_t[..., dk : 2 * dk].reshape(b_loc, t_full, h_loc * dk)
+        v_f = packed_t[..., 2 * dk : 2 * dk + dv_loc].reshape(b_loc, t_full, h_loc * dv_loc)
+        rg_f = packed_t[..., 2 * dk + dv_loc :].reshape(b_loc, t_full, h_loc, dk)
 
-      if has_branch_plan:
+      qk_l2_fused = False
+      if use_pallas_conv:
+        d_qk_loc = h_loc * dk
+        qk_w = jnp.concatenate([qc_.reshape(d_qk_loc, -1), kc_.reshape(d_qk_loc, -1)], axis=0)
+        if fast_branch_plan:
+          plan_local = precomputed_jump_plan_
+          if plan_local is None and jump_dst_.shape[1] > 0:
+            plan_local = kda_branched_conv_ops.prepare_conv_jump_plan(
+                jump_dst_, jump_src_, jump_tap_, seq_len=t_full, block_t=conv_bt
+            )
+          conv_mask_arg = conv_lin_mask_
+        else:
+          plan_local = None
+          if seg_full is None:
+            conv_mask_arg = jnp.full((b_loc, t_full), 7, dtype=jnp.int32)
+          else:
+            conv_mask_arg = jnp.zeros((b_loc, t_full), dtype=jnp.int32)
+            for tap in range(3):
+              lag = 3 - tap
+              shifted_ids = jnp.pad(seg_full, ((0, 0), (lag, 0)), constant_values=-1)[:, :t_full]
+              conv_mask_arg = conv_mask_arg | ((shifted_ids == seg_full).astype(jnp.int32) << tap)
+
+        q_flat, k_flat = kda_branched_conv_ops.kda_branched_conv_silu_l2norm(
+            qk_f,
+            qk_w,
+            conv_mask_arg,
+            l2_norm=True,
+            head_dim=dk,
+            q_scale=dk**-0.5,
+            eps=1e-6,
+            output_dtype=jnp.float32,
+            block_t=conv_bt,
+            jump_plan=plan_local,
+            interpret=conv_interpret,
+        )
+        q = q_flat.reshape(b_loc, t_full, h_loc, dk)
+        k = k_flat.reshape(b_loc, t_full, h_loc, dk)
+        v = kda_branched_conv_ops.kda_branched_conv_silu_l2norm(
+            v_f,
+            vc_.reshape(h_loc * dv_loc, -1),
+            conv_mask_arg,
+            l2_norm=False,
+            output_dtype=jnp.float32,
+            block_t=conv_bt,
+            jump_plan=plan_local,
+            interpret=conv_interpret,
+        ).reshape(b_loc, t_full, h_loc, dv_loc)
+        qk_l2_fused = True
+      elif has_branch_plan:
         if fast_branch_plan:
           d_qk_loc = h_loc * dk
-          qkv_f = jnp.concatenate([q_f, k_f, v_f], axis=-1)
+          if h_loc > 1:
+            qkv_f = jnp.concatenate([q_f, k_f, v_f], axis=-1)
           qkv_w = jnp.concatenate(
               [qc_.reshape(d_qk_loc, -1), kc_.reshape(d_qk_loc, -1), vc_.reshape(h_loc * dv_loc, -1)], axis=0
           )
@@ -1006,8 +1263,9 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         k = causal_depthwise_conv(k_f, kc_.reshape(h_loc * dk, -1), seg_full).reshape(b_loc, t_full, h_loc, dk)
         v = causal_depthwise_conv(v_f, vc_.reshape(h_loc * dv_loc, -1), seg_full).reshape(b_loc, t_full, h_loc, dv_loc)
 
-      q = _l2_normalize(q.astype(jnp.float32)) * (dk**-0.5)
-      k = _l2_normalize(k.astype(jnp.float32))
+      if not qk_l2_fused:
+        q = _l2_normalize(q.astype(jnp.float32)) * (dk**-0.5)
+        k = _l2_normalize(k.astype(jnp.float32))
       log_decay = -jnp.exp(alog_).reshape(1, 1, h_loc, 1) * jax.nn.softplus(
           rg_f.astype(jnp.float32) + dtb_.reshape(1, 1, h_loc, dk)
       )
@@ -1043,7 +1301,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
               gather_,
               scatter_,
               t_full,
-          ).reshape(b_loc, t_full, h_loc, dv_loc)
+          )
         else:
           out_full = out_kda[jnp.arange(b_loc)[:, None], scatter_]
       else:
@@ -1092,14 +1350,24 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         else:
           out_full = _delta_rule_scan(q, k, v.astype(jnp.float32), jnp.exp(log_decay), beta_full, resets)
 
-      out_loc = jax.lax.all_to_all(out_full.astype(x.dtype), axis_name=cp_axis, split_axis=1, concat_axis=2, tiled=True)
+      out_loc = _cp_a2a_seq_to_heads(
+          out_full.astype(x.dtype),
+          axis_name=cp_axis,
+          cp_size=cp_size,
+          b_loc=b_loc,
+          t_loc=t_loc,
+          h_loc=h_loc,
+          dv_loc=dv_loc,
+      )
       return out_loc.reshape(b_loc, t_loc, heads, dv) if v_splits > 1 else out_loc
 
     call_args = [packed_in, beta_cp, q_conv_h, k_conv_h, v_conv_h, a_log_h, dt_bias_h]
-    if has_segments:
+    if need_seg_full:
       call_args.append(decoder_segment_ids.astype(jnp.int32))
     if has_branch_plan:
       call_args.extend(branch_plan)
+    if has_precomputed_jump_plan:
+      call_args.append(conv_jump_plan)
     out = _run_cp(*call_args)
 
     gate = jax.nn.sigmoid(self.g_proj_2(g_in).reshape(batch, seq_len, heads, dv))
@@ -1176,7 +1444,7 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     g_last = log_decay.reshape(batch, n, c, heads * dk).sum(axis=2)  # [B, N, H * dk]
     g_last = g_last.reshape(batch, n, heads, dk).transpose(0, 2, 1, 3)  # [B, H, N, dk] (small)
     decay = jnp.where((seg[..., -1] > 0)[..., None], 0.0, jnp.exp(g_last))
-    beta_c = beta.reshape(batch, n, c, heads).transpose(0, 3, 1, 2)[..., None]
+    beta_c = beta.reshape(batch, n, c, heads).transpose(0, 3, 1, 2)[:, :, :, None, :]
     q, k, v = (t.astype(compute_dtype) for t in (q, k, v))
     out = self._pallas_fused_token_major_flat(
         q, k, v, log_decay, beta_c, seg, decay, out_dtype=q_in.dtype
@@ -1225,15 +1493,16 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     def run(q_, k_, v_, ld_, beta_, seg_, dl_):
       flat = lambda x: x.reshape(x.shape[0] * h, *x.shape[2:])
       seg_b = seg_[:, 0]  # [b, n, C], shared by the heads
+      seg_row = seg_b[:, :, None, :]
       return kda.fused.kda_fused_token_major(
           q_,
           k_,
           v_,
           ld_,
           flat(beta_),
-          seg_b[..., None],
-          seg_b[:, :, None, :],
-          flat(dl_)[..., None],
+          seg_row,
+          seg_row,
+          flat(dl_)[:, :, None, :],
           h,
           precision,
           interpret,
@@ -2854,16 +3123,36 @@ class OLMoE3DecoderLayer(nnx.Module):
       if loop_overrides is not None:
         # Cheap stop-gradient router diagnostics for LOOM collapse detection: normalized entropy +
         # zero-collective per-shard strided top-k sample across the full sequence (respecting router_token_mask).
-        rl_sg = jax.lax.stop_gradient(router_logits.astype(jnp.float32))
-        log_p = jax.nn.log_softmax(rl_sg, axis=-1)
-        ent = -jnp.sum(jnp.exp(log_p) * log_p, axis=-1) / jnp.log(float(self.config.num_experts))
-        if router_token_mask is not None:
-          rtm_bool = jax.lax.stop_gradient(router_token_mask != 0)
-          rtm_sg = rtm_bool.astype(jnp.float32)
-          ent_mean = jnp.sum(ent * rtm_sg) / jnp.maximum(jnp.sum(rtm_sg), 1.0)
+        # Gated on moe.ROUTER_IMBALANCE_ON when olmoe3_router_metrics_interval > 0 to eliminate
+        # 234 global AllReduces and 117 full-sequence FP32 log_softmax/top_k passes on non-interval steps.
+        rl_sg = jax.lax.stop_gradient(router_logits)
+        rtm_bool = (
+            jax.lax.stop_gradient(router_token_mask != 0)
+            if router_token_mask is not None
+            else jnp.ones(rl_sg.shape[:2], dtype=jnp.bool_)
+        )
+        imbalance_on = moe.ROUTER_IMBALANCE_ON.get()
+
+        def _compute_loop_router_entropy(args):
+          rl_in, m_in = args
+          log_p = jax.nn.log_softmax(rl_in.astype(jnp.float32), axis=-1)
+          ent = -jnp.sum(jnp.exp(log_p) * log_p, axis=-1) / jnp.asarray(
+              jnp.log(float(self.config.num_experts)), dtype=jnp.float32
+          )
+          if router_token_mask is not None:
+            m_f = m_in.astype(jnp.float32)
+            return jnp.sum(ent * m_f) / jnp.maximum(jnp.sum(m_f), 1.0)
+          return jnp.mean(ent)
+
+        if imbalance_on is None:
+          ent_mean = _compute_loop_router_entropy((rl_sg, rtm_bool))
         else:
-          rtm_bool = jnp.ones(rl_sg.shape[:2], dtype=jnp.bool_)
-          ent_mean = jnp.mean(ent)
+          ent_mean = jax.lax.cond(
+              imbalance_on,
+              _compute_loop_router_entropy,
+              lambda _: jnp.zeros((), dtype=jnp.float32),
+              (rl_sg, rtm_bool),
+          )
         self.sow(nnx.Intermediate, "loop_router_entropy", ent_mean)
 
         b_spec = active_dim_spec(self.mesh, self.activation_axis_names[0], self.config.logical_axis_rules, int(rl_sg.shape[0]))
@@ -2872,22 +3161,47 @@ class OLMoE3DecoderLayer(nnx.Module):
         rl_spec = PartitionSpec(b_spec, s_spec, None)
         mask_spec = PartitionSpec(b_spec, s_spec)
 
-        def _local_topk_sample(rl_l, m_l):
+        def _local_topk_sample(rl_l, m_l, on_l=None):
+          b_loc = int(rl_l.shape[0])
           s_loc = int(rl_l.shape[1])
           n_loc = min(s_loc, 8)
           stride = max(1, s_loc // n_loc)
-          rl_sub = rl_l[:, ::stride, :][:, :n_loc, :]
-          m_sub = m_l[:, ::stride][:, :n_loc]
-          _, topk_l = jax.lax.top_k(rl_sub, k_top)
-          return topk_l.astype(jnp.uint16), m_sub
 
-        topk_sample, topk_mask = jax.shard_map(
-            _local_topk_sample,
-            mesh=self.mesh,
-            in_specs=(rl_spec, mask_spec),
-            out_specs=(rl_spec, mask_spec),
-            check_vma=False,
-        )(rl_sg, rtm_bool)
+          def _do_sample(args):
+            rl_a, m_a = args
+            rl_sub = rl_a[:, ::stride, :][:, :n_loc, :].astype(jnp.float32)
+            m_sub = m_a[:, ::stride][:, :n_loc]
+            _, topk_l = jax.lax.top_k(rl_sub, k_top)
+            return topk_l.astype(jnp.uint16), m_sub
+
+          if on_l is None:
+            return _do_sample((rl_l, m_l))
+          return jax.lax.cond(
+              on_l,
+              _do_sample,
+              lambda _: (
+                  jnp.zeros((b_loc, n_loc, k_top), dtype=jnp.uint16),
+                  jnp.zeros((b_loc, n_loc), dtype=jnp.bool_),
+              ),
+              (rl_l, m_l),
+          )
+
+        if imbalance_on is None:
+          topk_sample, topk_mask = jax.shard_map(
+              _local_topk_sample,
+              mesh=self.mesh,
+              in_specs=(rl_spec, mask_spec),
+              out_specs=(rl_spec, mask_spec),
+              check_vma=False,
+          )(rl_sg, rtm_bool)
+        else:
+          topk_sample, topk_mask = jax.shard_map(
+              _local_topk_sample,
+              mesh=self.mesh,
+              in_specs=(rl_spec, mask_spec, PartitionSpec()),
+              out_specs=(rl_spec, mask_spec),
+              check_vma=False,
+          )(rl_sg, rtm_bool, imbalance_on)
         self.sow(nnx.Intermediate, "loop_router_topk_sample", topk_sample)
         self.sow(nnx.Intermediate, "loop_router_topk_mask", topk_mask)
       has_lb = self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None
@@ -3040,6 +3354,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       rngs: nnx.Rngs,
   ):
     self.config = config
+    self.mesh = mesh
     self.remat_policy_fn = remat_policy_fn
     self.remat_layers = config.olmoe3_per_layer_remat and config.remat_policy != "none"
     for i in range(config.inhomogeneous_layer_cycle_interval):
@@ -3086,6 +3401,66 @@ class OLMoE3ScannableBlock(nnx.Module):
 
     _olmoe3_scan_bwd_layer_fence.defvjp(_olmoe3_scan_bwd_layer_fence_fwd, _olmoe3_scan_bwd_layer_fence_bwd)
     use_bwd_fence = self.remat_layers and os.environ.get("OLMOE3_BWD_LAYER_FENCE", "1") == "1"
+
+    # Precompute `ConvJumpPlan` ONCE outside per-layer `jax.checkpoint` so all KDA layers in the
+    # cycle (and both `qk_f` and `v_f` within each layer) reuse one sorted jump plan (`~40 us` vs 210x).
+    if (
+        olmo_v8_meta is not None
+        and olmo_v8_meta.get("kda_conv_jump_plan") is None
+        and olmo_v8_meta.get("kda_conv_linear_mask") is not None
+        and olmo_v8_meta.get("kda_chunk_src_start") is not None
+        and olmo_v8_meta.get("kda_conv_jump_dst") is not None
+        and olmo_v8_meta["kda_conv_jump_dst"].shape[1] > 0
+        and self.mesh is not None
+    ):
+      cp_axis = getattr(self.config, "context_sharding", "context")
+      cp_size = self.mesh.shape.get(cp_axis, 1)
+      if cp_size > 1:
+        heads = self.config.gdn_num_value_heads
+        dk = self.config.gdn_key_head_dim
+        dv = self.config.gdn_value_head_dim
+        if cp_size <= heads and heads % cp_size == 0:
+          h_loc, dv_loc = heads // cp_size, dv
+        elif cp_size > heads and cp_size % heads == 0 and dv % (cp_size // heads) == 0:
+          h_loc, dv_loc = 1, dv // (cp_size // heads)
+        else:
+          h_loc, dv_loc = 0, 0
+        t_full_meta = olmo_v8_meta["kda_conv_linear_mask"].shape[1]
+        can_pre, pre_bt, _ = (
+            _can_use_pallas_branched_conv(
+                self.config,
+                t_full=t_full_meta,
+                h_loc=h_loc,
+                dk=dk,
+                dv_loc=dv_loc,
+                conv_size=self.config.gdn_conv_kernel_dim,
+                x_dtype=carry.dtype,
+                w_dtype=jnp.dtype(self.config.weight_dtype),
+            )
+            if h_loc > 0
+            else (False, None, False)
+        )
+        if can_pre:
+          batch_axes = nn.logical_to_mesh_axes(("activation_batch",), self.config.logical_axis_rules)[0]
+          b_spec = PartitionSpec(batch_axes, None)
+          plan_specs = kda_branched_conv_ops.ConvJumpPlan(*([b_spec] * 8))
+
+          @functools.partial(
+              jax.shard_map,
+              mesh=self.mesh,
+              in_specs=(b_spec, b_spec, b_spec),
+              out_specs=plan_specs,
+              check_vma=False,
+          )
+          def _build_conv_jump_plan(jd_, js_, jt_):
+            return kda_branched_conv_ops.prepare_conv_jump_plan(jd_, js_, jt_, seq_len=t_full_meta, block_t=pre_bt)
+
+          jump_plan = _build_conv_jump_plan(
+              olmo_v8_meta["kda_conv_jump_dst"],
+              olmo_v8_meta["kda_conv_jump_src"],
+              olmo_v8_meta["kda_conv_jump_tap"],
+          )
+          olmo_v8_meta = {**olmo_v8_meta, "kda_conv_jump_plan": jump_plan}
 
     x = carry
     moe_idx = 0

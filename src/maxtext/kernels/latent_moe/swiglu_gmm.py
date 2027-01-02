@@ -311,7 +311,7 @@ def swiglu_bwd(
     wo_transposed: bool = False,
     weight_buffers: int = 2,
     vmem_limit_bytes: int | None = None,
-    interpret: bool = False,
+    interpret: Any = False,
 ) -> tuple[jax.Array, jax.Array]:
   """Fused SwiGLU backward.
 
@@ -438,6 +438,247 @@ def swiglu_bwd(
       metadata={"xprof_metadata": json.dumps({"kernel": "swiglu_bwd", "tiling": list(tiling)})},
   )
   return call(group_metadata, group_offset, x, dy, wi_0, wi_1, wo)
+
+
+def _row_to_col_tile(row_1xm: jax.Array, tm: int, width: int) -> jax.Array:
+  """Convert a `(1, tm)` fp32 lane-oriented row vector into a `(tm, width)` tile.
+
+  When `tm` and `width` are multiples of 128 (all TPU production tilings), uses
+  native 128x128 XLU `jnp.transpose` so TPU v4 Mosaic never needs a sublane gather.
+  """
+  if tm % 128 == 0 and width % 128 == 0:
+    chunks = []
+    for c in range(tm // 128):
+      seg = row_1xm[:, c * 128 : (c + 1) * 128]
+      chunks.append(jnp.transpose(jnp.broadcast_to(seg, (128, 128)), (1, 0)))
+    col_128 = chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0)
+    return col_128 if width == 128 else jnp.concatenate([col_128] * (width // 128), axis=1)
+  return jnp.broadcast_to(jnp.expand_dims(row_1xm[0], -1), (tm, width))
+
+
+def _col_to_row_tile(col_mx1: jax.Array, tm: int) -> jax.Array:
+  """Convert a `(tm, 1)` fp32 sublane-oriented column vector into `(1, tm)` lane layout.
+
+  When `tm` is a multiple of 128 (all TPU production tilings), uses native 128x128
+  XLU `jnp.transpose` + 8-row sublane reduction so TPU v4 Mosaic never emits a
+  1D sublane->lane relayout or `tpu.dynamic_gather`.
+  """
+  if tm % 128 == 0:
+    iota8 = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    chunks = []
+    for c in range(tm // 128):
+      seg = col_mx1[c * 128 : (c + 1) * 128, :]
+      seg_t = jnp.transpose(jnp.broadcast_to(seg, (128, 128)), (1, 0))
+      row0 = jnp.sum(jnp.where(iota8 == 0, seg_t[:8, :], jnp.float32(0.0)), axis=0, keepdims=True)
+      chunks.append(row0)
+    return chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=1)
+  return col_mx1.reshape(1, tm)
+
+
+def swiglu_bwd_with_dw(
+    x: jax.Array,
+    d_out_e: jax.Array,
+    w_e: jax.Array,
+    wi_0: jax.Array,
+    wi_1: jax.Array,
+    wo: jax.Array,
+    group_sizes: jax.Array,
+    group_offset: jax.Array,
+    tiling: Tile3,
+    *,
+    wo_transposed: bool = False,
+    weight_buffers: int = 2,
+    vmem_limit_bytes: int | None = None,
+    interpret: Any = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Fused SwiGLU backward that computes per-row router-weight adjoint `d_w_e` in VMEM.
+
+  Given the unscaled output cotangent `d_out_e` and per-row scalar routing weight `w_e`,
+  computes per tile in VMEM and fp32:
+
+      a = x @ wi_0,  b = x @ wi_1,  dh_unscaled = d_out_e @ wo^T
+      h_q = (silu(a) * b).astype(out_dtype)
+      d_w_e[r] = <d_out_e[r], h_q[r] @ wo[e]>_D = <dh_unscaled[r], h_q[r]>_F
+      dh = dh_unscaled * w_e[:, None]
+      db = dh * silu(a),  da = dh * b * silu'(a)
+
+  This avoids both HBM materialization of `dy_e = w_e * d_out_e` and any division by `w_e`
+  (100% NaN-free when `w_e == 0`). Per-`n_i` partial dot products are written to strictly
+  disjoint slices of `partial_dw[tiles_n, 1, M]` so the parallel `tiles_n` grid axis stays
+  race-free on 2-core MegaCore, then reduced across `tiles_n` outside the kernel and masked
+  to 0.0 outside the active local group rows.
+
+  Args:
+    x: [M, D] forward input rows.
+    d_out_e: [M, D] unscaled cotangent of the FFN output (before multiplying by `w_e`).
+    w_e: [M] or [1, M] scalar per-row routing weights (cast to fp32).
+    wi_0, wi_1: [E_local, D, F].
+    wo: [E_local, F, D], or wo^T [E_local, D, F] if `wo_transposed`.
+    group_sizes, group_offset: see `gate_up_swiglu`.
+    tiling: (tm, tk, tn), k over D and n over F.
+    wo_transposed: `wo` is given as wo^T.
+    weight_buffers: Pipeline buffer count for the weight blocks.
+    vmem_limit_bytes: Optional Mosaic scoped VMEM limit.
+    interpret: Pallas interpret mode (bool or `pltpu.InterpretParams`).
+
+  Returns:
+    dadb: [2, M, F] (dadb[0] = da, dadb[1] = db) in `x.dtype`.
+    h: [M, F] in `x.dtype`.
+    d_w_e: [M] in fp32 (exact 0.0 outside local group rows).
+  """
+  m, d = x.shape
+  e_local, _, f = wi_0.shape
+  tm, tk, tn = tiling
+  tiles_k = _num_tiles(d, tk, "D")
+  tiles_n = _num_tiles(f, tn, "F")
+  _num_tiles(m, tm, "M")
+  out_dtype = x.dtype
+  w_2d = w_e.astype(jnp.float32).reshape(1, m)
+  group_metadata, num_active_tiles = _group_metadata(group_sizes, m, tm, group_offset, e_local, False)
+
+  def kernel(
+      group_metadata, group_offset, x_ref, dout_ref, w_ref, w0_ref, w1_ref, wo_ref, dadb_ref, h_ref, pdw_ref, *scratch
+  ):
+    del group_offset
+    grid_id = pl.program_id(1)
+    k_i = pl.program_id(2)
+    xv = x_ref[...]
+    pa = jnp.dot(xv, w0_ref[...], preferred_element_type=jnp.float32)
+    pb = jnp.dot(xv, w1_ref[...], preferred_element_type=jnp.float32)
+    if wo_transposed:
+      pdh = jnp.dot(dout_ref[...], wo_ref[...], preferred_element_type=jnp.float32)
+    else:
+      pdh = _dot_t(dout_ref[...], wo_ref[...])
+
+    def epilogue(a, b, dh_unscaled):
+      sig, silu = _silu_parts(a)
+      h_q = (silu * b).astype(out_dtype)
+      mask = _row_mask(grid_id, group_metadata, tm, tn)
+      dw_col = jnp.sum(
+          jnp.where(mask, dh_unscaled * h_q.astype(jnp.float32), jnp.float32(0.0)),
+          axis=1,
+          keepdims=True,
+      )
+      dw_row = _col_to_row_tile(dw_col, tm)
+      w_tile = _row_to_col_tile(w_ref[...], tm, tn)
+      dh = dh_unscaled * w_tile
+      db = dh * silu
+      da = dh * b * (sig * (1.0 + a * (1.0 - sig)))
+      prev_g = jnp.where(grid_id > 0, grid_id - 1, 0)
+      same_tile = jnp.logical_and(grid_id > 0, group_metadata[2][prev_g] == group_metadata[2][grid_id])
+      da_q = da.astype(out_dtype)
+      db_q = db.astype(out_dtype)
+
+      @pl.when(same_tile)
+      def _():
+        dadb_ref[0] = jnp.where(mask, da_q, dadb_ref[0])
+        dadb_ref[1] = jnp.where(mask, db_q, dadb_ref[1])
+        h_ref[...] = jnp.where(mask, h_q, h_ref[...])
+        pdw_ref[...] = pdw_ref[...] + dw_row
+
+      @pl.when(~same_tile)
+      def _():
+        zeros_mn = jnp.zeros_like(h_q)
+        dadb_ref[0] = jnp.where(mask, da_q, zeros_mn)
+        dadb_ref[1] = jnp.where(mask, db_q, zeros_mn)
+        h_ref[...] = jnp.where(mask, h_q, zeros_mn)
+        pdw_ref[...] = dw_row
+
+    if tiles_k == 1:
+      epilogue(pa, pb, pdh)
+    else:
+      acc_a, acc_b, acc_dh = scratch
+
+      @pl.when(k_i == 0)
+      def _():
+        acc_a[...] = jnp.zeros_like(acc_a)
+        acc_b[...] = jnp.zeros_like(acc_b)
+        acc_dh[...] = jnp.zeros_like(acc_dh)
+
+      acc_a[...] += pa
+      acc_b[...] += pb
+      acc_dh[...] += pdh
+
+      @pl.when(k_i == tiles_k - 1)
+      def _():
+        epilogue(acc_a[...], acc_b[...], acc_dh[...])
+
+  def row_map(n_i, g_i, k_i, gm, go):
+    del n_i, go
+    return gm[2][g_i], k_i
+
+  def w_row_map(n_i, g_i, k_i, gm, go):
+    del n_i, k_i, go
+    return 0, gm[2][g_i]
+
+  def w_map(n_i, g_i, k_i, gm, go):
+    return gm[1][g_i] - go[0], k_i, n_i
+
+  def wo_map(n_i, g_i, k_i, gm, go):
+    return gm[1][g_i] - go[0], n_i, k_i
+
+  def dadb_map(n_i, g_i, k_i, gm, go):
+    del k_i, go
+    return 0, gm[2][g_i], n_i
+
+  def h_map(n_i, g_i, k_i, gm, go):
+    del k_i, go
+    return gm[2][g_i], n_i
+
+  def pdw_map(n_i, g_i, k_i, gm, go):
+    del k_i, go
+    return n_i, 0, gm[2][g_i]
+
+  scratch_shapes = [] if tiles_k == 1 else [pltpu.VMEM((tm, tn), jnp.float32)] * 3
+  w_kw = {} if weight_buffers == 2 else {"pipeline_mode": pl.Buffered(weight_buffers)}
+  isz = x.dtype.itemsize
+  bytes_accessed = (
+      2 * m * d * isz * tiles_n
+      + m * 4 * tiles_n
+      + 3 * wi_0.size * wi_0.dtype.itemsize
+      + 3 * m * f * isz
+      + tiles_n * m * 4
+  )
+  call = pl.pallas_call(
+      kernel,
+      out_shape=(
+          _sds((2, m, f), out_dtype, x, d_out_e, w_2d, wi_0),
+          _sds((m, f), out_dtype, x, d_out_e, w_2d, wi_0),
+          _sds((tiles_n, 1, m), jnp.float32, x, d_out_e, w_2d, wi_0),
+      ),
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=2,
+          in_specs=[
+              pl.BlockSpec((tm, tk), row_map),
+              pl.BlockSpec((tm, tk), row_map),
+              pl.BlockSpec((1, tm), w_row_map),
+              pl.BlockSpec((None, tk, tn), w_map, **w_kw),
+              pl.BlockSpec((None, tk, tn), w_map, **w_kw),
+              pl.BlockSpec((None, tk, tn), w_map, **w_kw)
+              if wo_transposed
+              else pl.BlockSpec((None, tn, tk), wo_map, **w_kw),
+          ],
+          out_specs=(
+              pl.BlockSpec((2, tm, tn), dadb_map),
+              pl.BlockSpec((tm, tn), h_map),
+              pl.BlockSpec((None, 1, tm), pdw_map),
+          ),
+          grid=(tiles_n, num_active_tiles, tiles_k),
+          scratch_shapes=scratch_shapes,
+      ),
+      compiler_params=_compiler_params(("parallel", "arbitrary", "arbitrary"), vmem_limit_bytes),
+      interpret=interpret,
+      cost_estimate=pl.CostEstimate(flops=6 * m * d * f + 2 * m * f, transcendentals=m * f, bytes_accessed=bytes_accessed),
+      metadata={"xprof_metadata": json.dumps({"kernel": "swiglu_bwd_with_dw", "tiling": list(tiling)})},
+  )
+  dadb, h, partial_dw = call(group_metadata, group_offset, x, d_out_e, w_2d, wi_0, wi_1, wo)
+  group_offsets = group_metadata[0]
+  start_row = group_offsets[group_offset[0]]
+  end_row = group_offsets[group_offset[0] + e_local]
+  rows = jnp.arange(m, dtype=jnp.int32)
+  valid_rows = (rows >= start_row) & (rows < end_row)
+  d_w_e = jnp.where(valid_rows, jnp.sum(partial_dw[:, 0, :], axis=0), jnp.zeros((), jnp.float32))
+  return dadb, h, d_w_e
 
 
 # ------------------------------------------------------------------------------
@@ -569,10 +810,11 @@ def stacked_tgmm(
     *,
     out_dtype: jnp.dtype,
     lhs_mode: str = "swap",
+    lhs_row_scale: jax.Array | None = None,
     vmem_limit_bytes: int | None = None,
-    interpret: bool = False,
+    interpret: Any = False,
 ) -> jax.Array:
-  """out[e, s] = sum_{rows r in group e} lhs[r]^T rhs[s, r] for each local group e and stack index s.
+  """out[e, s] = sum_{rows r in group e} (scale[r] * lhs[r])^T rhs[s, r] per local group e and stack index s.
 
   Args:
     lhs: [M, K].
@@ -582,8 +824,10 @@ def stacked_tgmm(
     tiling: (tm, tk, tn).
     out_dtype: output dtype (fp32 accumulation inside).
     lhs_mode: "swap" (explicit lhs tile transpose) or "dot_general" (contract dim 0 of both tiles).
+    lhs_row_scale: Optional [1, M] or [M] fp32 per-row scale multiplied into `lhs` in VMEM before
+      the contraction, avoiding HBM materialization of scaled `lhs` (e.g. `w_e * d_out_e`).
     vmem_limit_bytes: Optional Mosaic scoped VMEM limit.
-    interpret: Pallas interpret mode.
+    interpret: Pallas interpret mode (bool or `pltpu.InterpretParams`).
 
   Returns:
     [E_local, S, K, N]. Empty groups get zeros.
@@ -594,10 +838,10 @@ def stacked_tgmm(
   tiles_k = _num_tiles(k, tk, "K")
   tiles_nh = _num_tiles(n, tn, "N")
   _num_tiles(m, tm, "M")
+  scale_2d = None if lhs_row_scale is None else lhs_row_scale.astype(jnp.float32).reshape(1, m)
   group_metadata, num_active_tiles = _group_metadata(group_sizes, m, tm, group_offset, num_local_groups, True)
 
-  def kernel(group_metadata, group_offset, lhs_ref, rhs_ref, out_ref, acc_ref):
-    del group_offset
+  def _body(group_metadata, lhs_ref, rhs_ref, scale_ref, out_ref, acc_ref):
     grid_id = pl.program_id(2)
     group_offsets, group_ids, _ = group_metadata
     group = group_ids[grid_id]
@@ -614,6 +858,9 @@ def stacked_tgmm(
     def _():
       lhs_v = lhs_ref[...]
       rhs_v = rhs_ref[...]
+      if scale_ref is not None:
+        scale_tile = _row_to_col_tile(scale_ref[...], tm, tk)
+        lhs_v = (lhs_v.astype(jnp.float32) * scale_tile).astype(lhs_v.dtype)
       lhs_v = jnp.where(_row_mask(grid_id, group_metadata, tm, tk), lhs_v, jnp.zeros_like(lhs_v))
       rhs_v = jnp.where(_row_mask(grid_id, group_metadata, tm, tn), rhs_v, jnp.zeros_like(rhs_v))
       if lhs_mode == "dot_general":
@@ -637,6 +884,10 @@ def stacked_tgmm(
     del k_i, go
     return j_i // tiles_nh, gm[2][g_i], j_i % tiles_nh
 
+  def scale_map(j_i, k_i, g_i, gm, go):
+    del j_i, k_i, go
+    return 0, gm[2][g_i]
+
   def out_map(j_i, k_i, g_i, gm, go):
     return gm[1][g_i] - go[0], j_i // tiles_nh, k_i, j_i % tiles_nh
 
@@ -645,15 +896,37 @@ def stacked_tgmm(
       + rhs.size * rhs.dtype.itemsize * tiles_k
       + num_local_groups * s * k * n * jnp.dtype(out_dtype).itemsize
   )
+  if scale_2d is None:
+    def kernel(group_metadata, group_offset, lhs_ref, rhs_ref, out_ref, acc_ref):
+      del group_offset
+      _body(group_metadata, lhs_ref, rhs_ref, None, out_ref, acc_ref)
+
+    in_specs = [
+        pl.BlockSpec((tm, tk), lhs_map),
+        pl.BlockSpec((None, tm, tn), rhs_map),
+    ]
+    call_args = (group_metadata, group_offset, lhs, rhs)
+    out_sds = _sds((num_local_groups, s, k, n), out_dtype, lhs, rhs)
+  else:
+    def kernel(group_metadata, group_offset, lhs_ref, rhs_ref, scale_ref, out_ref, acc_ref):
+      del group_offset
+      _body(group_metadata, lhs_ref, rhs_ref, scale_ref, out_ref, acc_ref)
+
+    in_specs = [
+        pl.BlockSpec((tm, tk), lhs_map),
+        pl.BlockSpec((None, tm, tn), rhs_map),
+        pl.BlockSpec((1, tm), scale_map),
+    ]
+    call_args = (group_metadata, group_offset, lhs, rhs, scale_2d)
+    out_sds = _sds((num_local_groups, s, k, n), out_dtype, lhs, rhs, scale_2d)
+    bytes_accessed += scale_2d.size * scale_2d.dtype.itemsize * s * tiles_nh * tiles_k
+
   call = pl.pallas_call(
       kernel,
-      out_shape=_sds((num_local_groups, s, k, n), out_dtype, lhs, rhs),
+      out_shape=out_sds,
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=2,
-          in_specs=[
-              pl.BlockSpec((tm, tk), lhs_map),
-              pl.BlockSpec((None, tm, tn), rhs_map),
-          ],
+          in_specs=in_specs,
           out_specs=pl.BlockSpec((None, None, tk, tn), out_map),
           grid=(s * tiles_nh, tiles_k, num_active_tiles),
           scratch_shapes=[pltpu.VMEM((tk, tn), jnp.float32)],
@@ -663,7 +936,7 @@ def stacked_tgmm(
       cost_estimate=pl.CostEstimate(flops=2 * m * k * n * s, transcendentals=0, bytes_accessed=bytes_accessed),
       metadata={"xprof_metadata": json.dumps({"kernel": "stacked_tgmm", "tiling": list(tiling)})},
   )
-  return call(group_metadata, group_offset, lhs, rhs)
+  return call(*call_args)
 
 
 # ------------------------------------------------------------------------------
@@ -672,6 +945,7 @@ def stacked_tgmm(
 
 
 def _wo_fwd(h, wo, group_sizes, group_offset, tiling: LatentFFNTiling, interpret):
+  varying = tuple(sorted(frozenset((*_extract_vma(h), *_extract_vma(wo)))))
   out = mblx_backend.gmm(
       h,
       wo,
@@ -680,6 +954,7 @@ def _wo_fwd(h, wo, group_sizes, group_offset, tiling: LatentFFNTiling, interpret
       tiling.wo_fwd,
       group_offset[0],
       interpret=interpret,
+      varying_axes=varying,
   )
   return out
 
@@ -833,3 +1108,137 @@ def latent_expert_ffn(
     tiling = tiling.clamp(m + pad, d, f)
   y = _latent_ffn(x_p, wi_0, wi_1, wo, group_sizes, group_offset, tiling, interpret)
   return y[:m] if pad else y
+
+
+def latent_expert_ffn_bwd_with_dw(
+    x_sorted: jax.Array,
+    d_out_e: jax.Array,
+    w_e: jax.Array,
+    wi_0: jax.Array,
+    wi_1: jax.Array,
+    wo: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    group_offset: jax.Array | int | None = None,
+    tiling: LatentFFNTiling | None = None,
+    w_grad_dtype: jnp.dtype = jnp.float32,
+    pretransposed: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    interpret: Any = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Fused expert FFN backward returning `(dx_e, d_w_e, dwi_0, dwi_1, dwo)` without HBM `dy_e`.
+
+  Runs `swiglu_bwd_with_dw`, `stacked_dlhs`, `stacked_tgmm` (dwi), and
+  `stacked_tgmm(..., lhs_row_scale=w_e)` (dwo), handling tile clamping and optional
+  row-multiple padding identically to `latent_expert_ffn`.
+
+  Args:
+    x_sorted: [M, D] expert-sorted forward inputs.
+    d_out_e: [M, D] unscaled expert-sorted output cotangent.
+    w_e: [M] or [1, M] scalar per-row routing weights.
+    wi_0, wi_1: [E_local, D, F] expert gate/up weights.
+    wo: [E_local, F, D] expert down weights.
+    group_sizes: int32[G] rows per group.
+    group_offset: First local group in `group_sizes` (default 0).
+    tiling: `LatentFFNTiling` (clamped to problem size; M padded to `row_multiple()`).
+    w_grad_dtype: Output dtype of `(dwi_0, dwi_1, dwo)` (default fp32 for scanned accumulation).
+    pretransposed: Optional precomputed `(wi_0_t, wi_1_t, wo_t)` in `x_sorted.dtype`
+      (avoids redundant per-chunk weight transposes inside a scanned backward loop).
+    interpret: Pallas interpret mode (bool or `pltpu.InterpretParams`).
+
+  Returns:
+    `(dx_e, d_w_e, dwi_0, dwi_1, dwo)` with shapes `([M, D], [M], [E_local, D, F],
+    [E_local, D, F], [E_local, F, D])`, where `dx_e` has `x_sorted.dtype`, `d_w_e` has
+    `float32`, and weight gradients have `w_grad_dtype`.
+  """
+  tiling = tiling or LatentFFNTiling()
+  m, d = x_sorted.shape
+  e_local, d_w, f = wi_0.shape
+  if d_w != d or wi_1.shape != wi_0.shape or wo.shape != (e_local, f, d):
+    raise ValueError(f"Shape mismatch: x {x_sorted.shape}, wi_0 {wi_0.shape}, wi_1 {wi_1.shape}, wo {wo.shape}.")
+  if group_offset is None:
+    group_offset = 0
+  group_offset = jnp.asarray(group_offset, dtype=jnp.int32).reshape((1,))
+  group_sizes = group_sizes.astype(jnp.int32)
+  dtype = x_sorted.dtype
+  d_out_e = d_out_e.astype(dtype)
+  w_1d = w_e.astype(jnp.float32).reshape((m,))
+  wi_0, wi_1, wo = (w.astype(dtype) for w in (wi_0, wi_1, wo))
+
+  tiling = tiling.clamp(m, d, f)
+  row_multiple = tiling.row_multiple()
+  pad = (-m) % row_multiple
+  if pad:
+    x_p = jnp.pad(x_sorted, ((0, pad), (0, 0)))
+    d_out_p = jnp.pad(d_out_e, ((0, pad), (0, 0)))
+    w_p = jnp.pad(w_1d, ((0, pad),))
+    tiling = tiling.clamp(m + pad, d, f)
+  else:
+    x_p, d_out_p, w_p = x_sorted, d_out_e, w_1d
+
+  vmem = tiling.vmem_limit_bytes
+  pre_t = tiling.pretranspose_weights
+  if pre_t:
+    if pretransposed is not None:
+      wi_0_t, wi_1_t, wo_t = pretransposed
+    else:
+      wi_0_t, wi_1_t, wo_t = wi_0.swapaxes(1, 2), wi_1.swapaxes(1, 2), wo.swapaxes(1, 2)
+  else:
+    wi_0_t, wi_1_t, wo_t = wi_0, wi_1, wo
+
+  dadb, h, d_w_e = swiglu_bwd_with_dw(
+      x_p,
+      d_out_p,
+      w_p[None, :],
+      wi_0,
+      wi_1,
+      wo_t,
+      group_sizes,
+      group_offset,
+      tiling.swiglu_bwd,
+      wo_transposed=pre_t,
+      weight_buffers=tiling.swiglu_bwd_weight_buffers,
+      vmem_limit_bytes=vmem,
+      interpret=interpret,
+  )
+  dx_e = stacked_dlhs(
+      dadb,
+      wi_0_t,
+      wi_1_t,
+      group_sizes,
+      group_offset,
+      tiling.dx,
+      out_dtype=dtype,
+      w_transposed=pre_t,
+      vmem_limit_bytes=vmem,
+      interpret=interpret,
+  )
+  dwi = stacked_tgmm(
+      x_p,
+      dadb,
+      group_sizes,
+      group_offset,
+      e_local,
+      tiling.dwi,
+      out_dtype=w_grad_dtype,
+      lhs_mode=tiling.tgmm_lhs_mode,
+      vmem_limit_bytes=vmem,
+      interpret=interpret,
+  )
+  dwo_t = stacked_tgmm(
+      d_out_p,
+      h[None],
+      group_sizes,
+      group_offset,
+      e_local,
+      tiling.dwo,
+      out_dtype=w_grad_dtype,
+      lhs_mode=tiling.tgmm_lhs_mode,
+      lhs_row_scale=w_p[None, :],
+      vmem_limit_bytes=vmem,
+      interpret=interpret,
+  )
+  dwo = dwo_t[:, 0].swapaxes(1, 2)
+  if pad:
+    dx_e = dx_e[:m]
+    d_w_e = d_w_e[:m]
+  return dx_e, d_w_e, dwi[:, 0], dwi[:, 1], dwo
